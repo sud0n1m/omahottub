@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Improve reliability while travelling and across dock/Wi-Fi switches:
+  - Allow daily backups on battery down to `min_battery_percent` when
+    `require_ac` is `false` (ignoring peripheral device batteries), while keeping
+    `verify` AC-gated via `verify_require_ac` (default `true`).
+  - Support `local_subnets` CIDR gating per destination (not inherited by extra
+    `destinations`), require an `SSH-` banner in `reachable()`, and wait/settle
+    up to `network_wait_seconds` (default 30) on wake before skipping.
+  - Check eligibility every 15 minutes (`*:00/15`, 2 min after boot) and defer
+    the `borg --version` check until a run actually proceeds past preflight.
+  - Pin `BORG_HOST_ID` from `/etc/machine-id` so Borg's stale-lock recovery
+    matches across Ethernet dock and Wi-Fi MAC changes.
+  - Hold an idle-only sleep inhibitor (`systemd-inhibit --what=idle`) during
+    active backup and verification runs without blocking lid-close sleep.
+  - Log concise non-sensitive run summaries to stdout/journal, preserve
+    `last-failure-<label>.stderr` on Borg errors, align `watch`/`status.py`
+    power messages, and keep **Back up now** enabled when a partial failure
+    leaves a destination due.
 - Recover from a snapshot left behind by a reboot or power loss during a run.
   The next run removes it through the helper's checked `delete` instead of
   failing every hour until someone cleans up. A snapshot from the current boot

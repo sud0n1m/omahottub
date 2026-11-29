@@ -1,4 +1,4 @@
-import importlib.util,json,os,stat,subprocess,sys,tempfile,unittest
+import contextlib,importlib.util,io,json,os,socket,stat,subprocess,sys,tempfile,threading,unittest
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -98,4 +98,76 @@ class Backend(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d)/'config';p.write_text(json.dumps({'backend':'borg','repository':'ssh://test@example.invalid/repo','ssh_key':'/fixture/key','known_hosts':'/fixture/hosts','password_file':'/fixture/password','borg':'/usr/bin/true','exclude_prefixes':['../secret']}))
    with self.assertRaises(ValueError):common.config(p)
+ def test_power_ok_ignores_device_scope_and_verify_requires_ac(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d)
+   (root/'AC').mkdir();(root/'AC/type').write_text('Mains\n');(root/'AC/online').write_text('0\n')
+   (root/'BAT0').mkdir();(root/'BAT0/type').write_text('Battery\n');(root/'BAT0/capacity').write_text('35\n')
+   (root/'hidpp_battery_0').mkdir();(root/'hidpp_battery_0/type').write_text('Battery\n');(root/'hidpp_battery_0/scope').write_text('Device\n');(root/'hidpp_battery_0/capacity').write_text('95\n');(root/'hidpp_battery_0/online').write_text('1\n')
+   (root/'usb_dev').mkdir();(root/'usb_dev/type').write_text('USB\n');(root/'usb_dev/scope').write_text('Device\n');(root/'usb_dev/online').write_text('1\n')
+   self.assertFalse(backup.ac_online(root))
+   self.assertEqual(backup.battery_percent(root),35)
+   with patch.object(backup,'ac_online',return_value=False),patch.object(backup,'battery_percent',return_value=35):
+    self.assertFalse(backup.power_ok({'require_ac':True}))
+    self.assertTrue(backup.power_ok({'require_ac':False,'min_battery_percent':30}))
+    self.assertFalse(backup.power_ok({'require_ac':False,'min_battery_percent':40}))
+   with patch.object(backup,'ac_online',return_value=True),patch.object(backup,'battery_percent',return_value=10):
+    self.assertTrue(backup.power_ok({'require_ac':False,'min_battery_percent':40}))
+   out=io.StringIO()
+   with patch.object(backup,'STATE',root/'state'),patch.object(backup,'config',return_value={'profile':'p','require_ac':False,'min_battery_percent':30,'verify_require_ac':True,'targets':[{'profile':'p'}]}),\
+        patch.object(backup.watch,'verify_due',return_value=True),patch.object(backup,'ac_online',return_value=False),\
+        patch.object(backup.subprocess,'check_output',side_effect=AssertionError('borg ran')),patch.object(sys,'argv',['omahottub','verify']),contextlib.redirect_stdout(out):
+    backup.main()
+   self.assertEqual(out.getvalue().strip(),'Monthly check waits for AC power')
+ def test_environment_sets_deterministic_host_id(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d)
+   for name in ['key','password','hosts']:(root/name).write_text('fixture');(root/name).chmod(0o600)
+   mid=root/'machine-id';mid.write_text('deadbeef1234\n')
+   c={'ssh_key':str(root/'key'),'password_file':str(root/'password'),'known_hosts':str(root/'hosts')}
+   with patch.object(backup,'MACHINE_ID',mid),patch.dict(os.environ,{'BORG_HOST_ID':'stale-mac-id'}):
+    env=backup.environment(c)
+   self.assertEqual(env['BORG_HOST_ID'],f'{socket.gethostname()}@deadbeef1234')
+ def test_borg_preserves_last_failure_stderr(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d);state=root/'state';state.mkdir()
+   for name in ['key','password','hosts']:(root/name).write_text('fixture');(root/name).chmod(0o600)
+   fake=root/'fake-borg'
+   fake.write_text('#!/bin/sh\nmode="$1"\nif [ "$mode" = "fail" ]; then echo "lock timeout" >&2; exit 2; fi\necho "ok"\n')
+   fake.chmod(0o700)
+   c={'borg':str(fake),'ssh_key':str(root/'key'),'password_file':str(root/'password'),'known_hosts':str(root/'hosts')}
+   with patch.object(backup,'STATE',state):
+    with self.assertRaisesRegex(RuntimeError,'returned 2'):backup.borg(c,['fail'],'backup')
+    kept=state/'last-failure-backup.stderr'
+    self.assertTrue(kept.exists())
+    self.assertEqual(stat.S_IMODE(kept.stat().st_mode),0o600)
+    self.assertIn('rc=2',kept.read_text());self.assertIn('lock timeout',kept.read_text())
+    self.assertEqual(backup.borg(c,['ok'],'backup').strip(),'ok')
+    self.assertEqual((state/'backup.stderr').read_text(),'')
+    self.assertIn('lock timeout',kept.read_text())
+ def test_run_defers_version_check_when_covered(self):
+  with tempfile.TemporaryDirectory() as d:
+   state=Path(d);c={'profile':'one','borg':'/fixture/borg','targets':[{'profile':'one','receipt':'last-success.json'}]}
+   out=io.StringIO()
+   with patch.object(backup,'STATE',state),patch.object(backup,'config',return_value=c),patch.object(backup,'due',return_value=False),\
+        patch.object(backup.subprocess,'check_output',side_effect=AssertionError('version checked')),patch.object(sys,'argv',['omahottub','run']),contextlib.redirect_stdout(out):
+    backup.main()
+   self.assertEqual(out.getvalue().strip(),'Skipped: already covered')
+   self.assertEqual(json.loads((state/'status.json').read_text())['reason'],'covered')
+ def test_reachable_requires_ssh_banner(self):
+  def serve(payload):
+   srv=socket.socket(socket.AF_INET,socket.SOCK_STREAM);srv.bind(('127.0.0.1',0));srv.listen(1)
+   port=srv.getsockname()[1]
+   def worker():
+    conn,_=srv.accept()
+    with conn:
+     if payload is not None:conn.sendall(payload)
+    srv.close()
+   t=threading.Thread(target=worker,daemon=True);t.start()
+   return port,t
+  for payload,expected in [(b'SSH-2.0-OpenSSH_9.9\r\n',True),(b'HTTP/1.1 302 Found\r\n',False),(None,False)]:
+   with self.subTest(payload):
+    port,t=serve(payload)
+    try:self.assertEqual(backup.reachable({'repository':f'ssh://u@127.0.0.1:{port}/repo'},timeout=2),expected)
+    finally:t.join(timeout=2)
 if __name__=='__main__':unittest.main()

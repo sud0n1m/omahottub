@@ -1,8 +1,8 @@
 [Unit]
-Description=Check Omarchy Backup eligibility hourly
+Description=Check Omarchy Backup eligibility every 15 minutes
 [Timer]
-OnStartupSec=10min
-OnCalendar=hourly
+OnStartupSec=2min
+OnCalendar=*:00/15
 Persistent=true
 Unit=omarchy-backup.service
 [Install]

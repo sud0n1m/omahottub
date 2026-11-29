@@ -29,7 +29,10 @@ def problems(c,at):
     newest=max([x for x in saved.values() if x],default=None)
     if not newest or at-newest>timedelta(hours=c.get('stale_hours',36)):
         age='No backup has been saved yet.' if not newest else 'Last saved %s (%d days ago).'%(newest.astimezone(at.tzinfo).strftime('%a %b %-d, %H:%M'),(at-newest).days)
-        found['stale']=('Backups have stopped',age+' Backups need AC power and a logged-in session; the home copy also needs the home network.')
+        if c.get('require_ac',True):power_note='Backups need AC power and a logged-in session; the home copy also needs the home network.'
+        elif c.get('min_battery_percent'):power_note='Backups need AC power (or at least %d%% battery) and a logged-in session; the home copy also needs the home network.'%c['min_battery_percent']
+        else:power_note='Backups need a logged-in session and network access; the home copy also needs the home network.'
+        found['stale']=('Backups have stopped',age+' '+power_note)
     elif len(targets)>1:
         # One destination quietly falling behind is worth knowing, but less urgent.
         behind=[t['name'] for t in targets if not saved[t['name']] or at-saved[t['name']]>BEHIND]

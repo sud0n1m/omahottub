@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unprivileged Borg runner. Snapshot privileges are confined to snapshot.py."""
-import argparse,fcntl,json,os,re,shlex,signal,socket,subprocess,sys,time,uuid
+import argparse,contextlib,fcntl,ipaddress,json,os,re,shlex,shutil,signal,socket,subprocess,sys,time,uuid
 from urllib.parse import urlsplit
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
@@ -9,6 +9,7 @@ from common import CONFIG,STATE,config,read,write
 import browse,watch
 HELPER='/usr/local/libexec/omarchy-backup/snapshot'
 BOOT=Path('/proc/sys/kernel/random/boot_id')
+MACHINE_ID=Path('/etc/machine-id')
 
 def now():return datetime.now().astimezone().isoformat()
 def due(receipt,c,at=None):
@@ -19,12 +20,46 @@ def due(receipt,c,at=None):
         return receipt.get('profile')!=c['profile'] or not slot<=stamp<=at
     except (KeyError,TypeError,ValueError):return True
 
+def device_scope(p):
+    try:return (p/'scope').read_text().strip()=='Device'
+    except OSError:return False
+
 def ac_online(root=Path('/sys/class/power_supply')):
-    for p in root.iterdir():
+    try:entries=list(root.iterdir())
+    except OSError:return False
+    for p in entries:
+        if device_scope(p):continue
         try:
             if (p/'type').read_text().strip()!='Battery' and (p/'online').read_text().strip()=='1':return True
         except OSError:pass
     return False
+
+def battery_percent(root=Path('/sys/class/power_supply')):
+    try:entries=list(root.iterdir())
+    except OSError:return None
+    values=[]
+    for p in entries:
+        if device_scope(p):continue
+        try:
+            if (p/'type').read_text().strip()=='Battery':
+                v=int((p/'capacity').read_text().strip())
+                if 0<=v<=100:values.append(v)
+        except (OSError,ValueError):pass
+    return max(values) if values else None
+
+def power_ok(c):
+    if ac_online():return True
+    if c.get('require_ac',True):return False
+    floor=c.get('min_battery_percent')
+    if floor is not None:
+        pct=battery_percent()
+        if pct is not None and pct<floor:return False
+    return True
+
+def host_id(path=None):
+    try:mid=(path or MACHINE_ID).read_text().strip()
+    except OSError:return None
+    return f'{socket.gethostname()}@{mid}' if mid else None
 
 def environment(c):
     for key in ['ssh_key','password_file']:
@@ -34,6 +69,8 @@ def environment(c):
     env={k:v for k,v in os.environ.items() if not k.startswith('BORG_')}
     env.update(BORG_PASSCOMMAND=shlex.join(['/usr/bin/cat',c['password_file']]),BORG_CACHE_DIR=str(STATE/'cache'),BORG_SECURITY_DIR=str(STATE/'security'),
         BORG_RSH=shlex.join(['ssh','-i',c['ssh_key'],'-o','IdentitiesOnly=yes','-o','IdentityAgent=none','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+c['known_hosts'],'-o','ConnectTimeout=8','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3']))
+    hid=host_id()
+    if hid:env['BORG_HOST_ID']=hid
     return env
 
 def emit(state,reason,c,**extra):
@@ -51,7 +88,13 @@ def borg(c,args,label,cwd=None,output=True):
                 except subprocess.TimeoutExpired:
                     os.killpg(result.pid,signal.SIGKILL);result.wait(timeout=10)
             raise
-    if result.returncode:raise RuntimeError('Borg '+label+' returned '+str(result.returncode)+'; inspect private '+label+'.stderr')
+    if result.returncode:
+        failure_log=STATE/('last-failure-'+label+'.stderr')
+        try:
+            text=(STATE/(label+'.stderr')).read_text(errors='replace')
+            tmp=failure_log.with_suffix('.tmp');tmp.write_text(f'# {now()} rc={result.returncode}\n'+text);tmp.chmod(0o600);os.replace(tmp,failure_log)
+        except OSError:pass
+        raise RuntimeError('Borg '+label+' returned '+str(result.returncode)+'; inspect private '+label+'.stderr')
     # Large listings are streamed from the private stdout file instead of loaded.
     return (STATE/(label+'.stdout')).read_text() if output else STATE/(label+'.stdout')
 
@@ -74,40 +117,127 @@ def create_snapshot():
         snapshot('delete')
         return snapshot('create')
 
+def local_addresses():
+    ip_bin=shutil.which('ip') or '/usr/bin/ip'
+    try:
+        out=subprocess.check_output([ip_bin,'-j','addr','show','up'],text=True,timeout=5)
+        ifaces=json.loads(out)
+    except (OSError,subprocess.SubprocessError,ValueError):return None
+    addrs=[]
+    for iface in ifaces:
+        if iface.get('ifname')=='lo' or 'LOWER_UP' not in iface.get('flags',[]):continue
+        for info in iface.get('addr_info',[]):
+            if info.get('scope')=='global' and isinstance(info.get('local'),str):
+                try:addrs.append(ipaddress.ip_address(info['local']))
+                except ValueError:pass
+    return addrs
+
+def subnet_allowed(t,addrs=None):
+    nets=t.get('local_subnets')
+    if not nets:return True
+    addrs=local_addresses() if addrs is None else addrs
+    if not addrs:return False
+    return any(ip in ipaddress.ip_network(net,strict=False) for ip in addrs for net in nets)
+
 def reachable(t,timeout=5):
     # A destination that cannot be reached (away from home, offline) is skipped, not failed.
+    if not subnet_allowed(t):return False
     url=urlsplit(t['repository'])
     if not url.hostname:return True
     try:
-        with socket.create_connection((url.hostname,url.port or 22),timeout=timeout):return True
+        with socket.create_connection((url.hostname,url.port or 22),timeout=timeout) as s:
+            s.settimeout(timeout)
+            return s.recv(64).startswith(b'SSH-')
     except OSError:return False
 
-def run(c):
+def wait_reachable(targets,wait_s=0,poll_s=3,settle_s=5):
+    ready=[t for t in targets if reachable(t)]
+    if ready or wait_s<=0:return ready
+    deadline=time.monotonic()+wait_s
+    while time.monotonic()<deadline:
+        step=min(poll_s,max(0.0,deadline-time.monotonic()))
+        if step>0:time.sleep(step)
+        ready=[t for t in targets if reachable(t)]
+        if ready:
+            if len(ready)<len(targets) and settle_s>0:
+                pause=min(settle_s,max(0.0,deadline-time.monotonic()))
+                if pause>0:time.sleep(pause);ready=[t for t in targets if reachable(t)]
+            return ready
+    return []
+
+@contextlib.contextmanager
+def inhibit_idle(why='Backup in progress'):
+    # Inhibit idle suspend only; closing the lid must still sleep safely.
+    cmd=shutil.which('systemd-inhibit');proc=None
+    if cmd:
+        try:proc=subprocess.Popen([cmd,'--what=idle','--who=Omahottub','--why='+why,'--mode=block','/usr/bin/cat'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        except OSError:proc=None
+    try:yield
+    finally:
+        if proc is not None:
+            if proc.stdin:
+                try:proc.stdin.close()
+                except OSError:pass
+            try:proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:proc.kill();proc.wait()
+
+def check_version(c):
+    version=subprocess.check_output([c['borg'],'--version'],text=True,timeout=10)
+    # The first word is the executable's own name, e.g. 'borg-1.4.5 1.4.5' for a pinned download.
+    if not re.fullmatch(r'\S+ 1\.4\.\d+\s*',version):raise SystemExit('This alpha requires Borg 1.4.x')
+
+def run(c,before_snapshot=None):
     if (STATE/'cleanup-needed.json').exists():raise RuntimeError('Snapshot cleanup requires attention; clean up and run doctor')
     pending=[t for t in c.get('targets',[c]) if due(read(STATE/t.get('receipt','last-success.json'),{}),t)]
-    if not pending:emit('skipped','covered',c);return
-    if c.get('require_ac',True) and not ac_online():emit('skipped','power',c);return
-    pending=[t for t in pending if reachable(t)]
-    if not pending:emit('skipped','network',c);return
+    if not pending:emit('skipped','covered',c);print('Skipped: already covered',flush=True);return
+    if not power_ok(c):
+        emit('skipped','power',c)
+        if c.get('require_ac',True):print('Skipped: waiting for power (AC required)',flush=True)
+        else:
+            pct=battery_percent()
+            print(f"Skipped: waiting for power (battery {pct if pct is not None else '?'}% < {c.get('min_battery_percent')}%)",flush=True)
+        return
+    ready=wait_reachable(pending,c.get('network_wait_seconds',0))
+    if not ready:
+        emit('skipped','network',c)
+        print('Skipped: no reachable destination (due: '+', '.join(t.get('name','nas') for t in pending)+')',flush=True)
+        return
+    ready_names={t.get('name','nas') for t in ready}
+    for t in pending:
+        if t.get('name','nas') not in ready_names:print('Skipped destination '+t.get('name','nas')+': unreachable',flush=True)
+    if before_snapshot:before_snapshot()
     made=False;failed=[]
-    try:
-        emit('running','snapshot',c)
-        # The root helper never executes this user-owned runner.
-        source=Path(create_snapshot());made=True
-        expected=Path('/var/lib/omarchy-backup/home')/Path.home().name
-        if source!=expected:raise RuntimeError('Unexpected snapshot path')
-        # One frozen snapshot feeds every destination, so their archives match.
-        name='home-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8]
-        for t in pending:
-            emit('running','backup',c,destination=t.get('name','nas'))
-            try:capture(t,source,name)
-            except Exception:failed.append(t.get('name','nas'))
-    finally:
-        if made:
-            try:snapshot('delete')
-            except BaseException:
-                write(STATE/'cleanup-needed.json',{'time':now()})
-                raise
+    with inhibit_idle('Backup in progress'):
+        try:
+            emit('running','snapshot',c)
+            # The root helper never executes this user-owned runner.
+            source=Path(create_snapshot());made=True
+            expected=Path('/var/lib/omarchy-backup/home')/Path.home().name
+            if source!=expected:raise RuntimeError('Unexpected snapshot path')
+            # One frozen snapshot feeds every destination, so their archives match.
+            name='home-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8]
+            for t in ready:
+                dest=t.get('name','nas')
+                emit('running','backup',c,destination=dest)
+                try:
+                    receipt=capture(t,source,name)
+                    if isinstance(receipt,dict):
+                        new_gb=(receipt.get('stats') or {}).get('deduplicated_size',0)/1e9
+                        print(f"Saved {dest}: {name} ({receipt.get('duration_s',0):.1f}s, {new_gb:.2f} GB new)",flush=True)
+                    else:
+                        print(f"Saved {dest}: {name}",flush=True)
+                except Exception as e:
+                    failed.append(dest)
+                    print(f"Failed {dest}: {e}",flush=True)
+        finally:
+            if made:
+                try:snapshot('delete')
+                except BaseException:
+                    write(STATE/'cleanup-needed.json',{'time':now()})
+                    raise
     if failed:raise RuntimeError('Backup failed for '+', '.join(failed)+'; inspect private backup logs')
     emit('success','saved',c)
 
@@ -129,16 +259,14 @@ def main():
     if a.action=='ls' and browse.indexed(browse.archive_name(a.archive)):return show(browse.listing(a.archive,a.path or ''),a.json)
     if a.action=='watch':print('Problems: '+(', '.join(watch.watch(c)) or 'none'));return
     if a.action=='verify' and not any(watch.verify_due(t) for t in c.get('targets',[c])):print('Monthly check not due');return
-    if a.action=='verify' and c.get('require_ac',True) and not ac_online():print('Monthly check waits for AC power');return
+    if a.action=='verify' and c.get('verify_require_ac',True) and not ac_online():print('Monthly check waits for AC power');return
     with (STATE/'runner.lock').open('a') as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             # A scheduled check simply waits for tomorrow rather than reporting a failure.
             if a.action=='verify':print('A backup is running; the monthly check will retry');return
             raise SystemExit('Another backup operation is active')
-        version=subprocess.check_output([c['borg'],'--version'],text=True,timeout=10)
-        # The first word is the executable's own name, e.g. 'borg-1.4.5 1.4.5' for a pinned download.
-        if not re.fullmatch(r'\S+ 1\.4\.\d+\s*',version):raise SystemExit('This alpha requires Borg 1.4.x')
+        if a.action!='run':check_version(c)
         def stop(signum,frame):raise InterruptedError('Backup operation interrupted')
         signal.signal(signal.SIGTERM,stop)
         try:
@@ -149,20 +277,21 @@ def main():
                 print('Config, local credentials and snapshot helper ready; NAS access not tested.')
             elif a.action=='init':
                 borg(c,['init','--encryption=repokey',c['repository']],'init');print('Encrypted repository initialized. Export its key before scheduling.')
-            elif a.action=='run':run(c)
+            elif a.action=='run':run(c,before_snapshot=lambda:check_version(c))
             elif a.action=='check':
                 emit('running','verify',c);borg(c,['check','--verify-data','--lock-wait','30',c['repository']],'check')
                 write(STATE/'last-check.json',{'finished':now(),'profile':c['profile']});emit('success','verified',c)
             elif a.action=='verify':
                 failed=[]
-                for t in c.get('targets',[c]):
-                    if not watch.verify_due(t) or not reachable(t):continue
-                    try:
-                        emit('running','verify',c,destination=t.get('name','nas'));borg(t,['check','--verify-data','--lock-wait','30',t['repository']],'check'+t.get('label',''))
-                        emit('running','drill',c,destination=t.get('name','nas'));result=watch.drill(t,borg)
-                        write(STATE/t.get('check','last-check.json'),{'finished':now(),'profile':t['profile'],'drill':result})
-                        print('%s: data check passed; restore drill compared %d of %d sampled files with 0 mismatches.'%(t.get('name','nas'),result['compared'],result['sampled']))
-                    except Exception as e:failed.append(t.get('name','nas'));print('%s: %s'%(t.get('name','nas'),e))
+                with inhibit_idle('Backup verification in progress'):
+                    for t in c.get('targets',[c]):
+                        if not watch.verify_due(t) or not reachable(t):continue
+                        try:
+                            emit('running','verify',c,destination=t.get('name','nas'));borg(t,['check','--verify-data','--lock-wait','30',t['repository']],'check'+t.get('label',''))
+                            emit('running','drill',c,destination=t.get('name','nas'));result=watch.drill(t,borg)
+                            write(STATE/t.get('check','last-check.json'),{'finished':now(),'profile':t['profile'],'drill':result})
+                            print('%s: data check passed; restore drill compared %d of %d sampled files with 0 mismatches.'%(t.get('name','nas'),result['compared'],result['sampled']))
+                        except Exception as e:failed.append(t.get('name','nas'));print('%s: %s'%(t.get('name','nas'),e))
                 if failed:raise RuntimeError('Data check failed for '+', '.join(failed))
                 emit('success','verified',c)
             elif a.action=='export-key':

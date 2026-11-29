@@ -1,5 +1,5 @@
 """Configuration and scope shared by the unprivileged alpha runner."""
-import hashlib,json,os,re,shutil,stat
+import hashlib,ipaddress,json,os,re,shutil,stat
 from pathlib import Path
 CONFIG=Path.home()/'.config/omarchy-backup/config.json'
 STATE=Path.home()/'.local/state/omarchy-backup'
@@ -16,6 +16,11 @@ def write(path,value):
     path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(value,indent=2)+'\n');tmp.chmod(0o600);os.replace(tmp,path)
 
+def subnets(value,prefix=''):
+    if not isinstance(value,list) or any(not isinstance(x,str) or not x for x in value):raise ValueError(prefix+'local_subnets must be a list of CIDR subnets')
+    try:return [str(ipaddress.ip_network(x,strict=False)) for x in value]
+    except ValueError:raise ValueError(prefix+'local_subnets must be a list of CIDR subnets')
+
 def config(path=CONFIG):
     c=read(path)
     if not isinstance(c,dict) or c.get('backend')!='borg':raise ValueError('Configure the Borg backend first')
@@ -23,8 +28,12 @@ def config(path=CONFIG):
     if not isinstance(repo,str) or not repo.startswith('ssh://') or any(x in repo for x in ['\n','\r','\0','::']):raise ValueError('repository must be an ssh:// Borg URL')
     if type(c.get('due_hour',18)) is not int or not 0<=c.get('due_hour',18)<=23:raise ValueError('due_hour must be 0..23')
     if type(c.get('require_ac',True)) is not bool:raise ValueError('require_ac must be boolean')
-    for key,low,high in [('stale_hours',12,24*14),('verify_days',1,365)]:
+    if type(c.get('verify_require_ac',True)) is not bool:raise ValueError('verify_require_ac must be boolean')
+    for key,low,high in [('stale_hours',12,24*14),('verify_days',1,365),('min_battery_percent',1,100),('network_wait_seconds',0,120)]:
         if key in c and (type(c[key]) is not int or not low<=c[key]<=high):raise ValueError(key+' must be an integer from %d to %d'%(low,high))
+    if 'min_battery_percent' in c and c.get('require_ac',True):raise ValueError('Set require_ac to false when using min_battery_percent')
+    c['network_wait_seconds']=c.get('network_wait_seconds',30)
+    c['local_subnets']=subnets(c.get('local_subnets',[]))
     for key in ['ssh_key','known_hosts','password_file']:
         if not isinstance(c.get(key),str) or not c[key]:raise ValueError('Missing '+key)
         c[key]=str(Path(c[key]).expanduser().absolute())
@@ -59,6 +68,7 @@ def targets(c):
         for key,default,low,high in [('verify_days',90,1,365)]:
             t[key]=d.get(key,default)
             if type(t[key]) is not int or not low<=t[key]<=high:raise ValueError(d['name']+': '+key+' must be an integer from %d to %d'%(low,high))
+        t['local_subnets']=subnets(d.get('local_subnets',[]),d['name']+': ')
         t['profile']=profile(c,repo);t.pop('destinations',None);out.append(t)
     return out
 

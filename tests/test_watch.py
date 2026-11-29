@@ -41,6 +41,17 @@ class Watch(unittest.TestCase):
   self.assertEqual(watch.watch(C,AT,lambda t,b:bodies.update({t:b})),['cleanup','stale','unverified'])
   self.assertIn('1 days ago',bodies['Backups have stopped'])
   self.assertEqual(watch.watch({'profile':'p','stale_hours':48},AT,lambda t,b:None),['cleanup','unverified'])
+ def test_stale_alert_reflects_power_policy(self):
+  self.healthy();self.put('last-success.json',{'finished':(AT-timedelta(hours=40)).isoformat(),'profile':'p'})
+  bodies={}
+  watch.watch({'profile':'p','require_ac':True},AT,lambda t,b:bodies.update({t:b}))
+  self.assertIn('need AC power and a logged-in session',bodies['Backups have stopped'])
+  bodies={}
+  watch.watch({'profile':'p','require_ac':False,'min_battery_percent':30},AT+timedelta(hours=13),lambda t,b:bodies.update({t:b}))
+  self.assertIn('at least 30% battery',bodies['Backups have stopped'])
+  bodies={}
+  watch.watch({'profile':'p','require_ac':False},AT+timedelta(hours=26),lambda t,b:bodies.update({t:b}))
+  self.assertIn('need a logged-in session and network access',bodies['Backups have stopped'])
  def test_missing_or_broken_state_counts_as_stale(self):
   (self.state/'last-success.json').write_text('{"finished":"not a time"}')
   self.assertEqual(watch.watch(C,AT,lambda t,b:None),['stale'])

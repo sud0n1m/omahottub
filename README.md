@@ -96,13 +96,22 @@ Add others, for example an off-site Borg host, under `destinations`:
 
 Each run takes one snapshot and saves the same archive to every destination that
 is due. A destination that cannot be reached, for example the home NAS while
-travelling, is skipped instead of failing. If one destination fails, the others
-still run, and the failure alert names it. `password_file` defaults to the
-primary's. `verify` checks each destination on its own schedule (off-site default:
-every 90 days, since a full check downloads the repository). `watch` reports
-"stopped" only when no destination has saved for `stale_hours`, and separately
-when one destination is more than 8 days behind. The restore browser and
-`restore` use the primary repository.
+travelling, is skipped instead of failing. Set `local_subnets` (CIDR list, such
+as `["10.0.0.0/23"]`) on a LAN-only destination so away networks with overlapping
+RFC1918 addresses or Tailscale routes skip it instead of failing SSH auth. If
+one destination fails, the others still run, and the failure alert names it.
+`password_file` defaults to the primary's.
+
+On laptops that travel, set `"require_ac": false` with `"min_battery_percent": 30`
+to allow daily backups on battery while keeping `verify` AC-gated by default
+(`"verify_require_ac": true`). The timer runs every 15 minutes (`*:00/15`) and
+waits up to `network_wait_seconds` (default 30) after wake for network
+interfaces to settle, while blocking idle suspend (not lid-close sleep) during
+active backups. `verify` checks each destination on its own schedule (off-site
+default: every 90 days, since a full check downloads the repository). `watch`
+reports "stopped" only when no destination has saved for `stale_hours`, and
+separately when one destination is more than 8 days behind. The restore browser
+and `restore` use the primary repository.
 
 ### Getting a file or folder back
 

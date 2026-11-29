@@ -250,7 +250,8 @@ def legacy_main():
 def borg_view(current, receipt, check, c, service, timer, now, extra=()):
     # Keep saved evidence independent of later failed, skipped or checking runs.
     from backend.backup import due
-    saved = receipt if isinstance(receipt, dict) and receipt.get('profile') == c['profile'] else {}
+    primary_saved = receipt if isinstance(receipt, dict) and receipt.get('profile') == c['profile'] else {}
+    saved = primary_saved
     # Extra destinations: (target, receipt, check). The newest save anywhere counts as saved.
     others = [(t, r if isinstance(r, dict) and r.get('profile') == t['profile'] else {}, k) for t, r, k in extra]
     for t, r, _ in others:
@@ -271,7 +272,9 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=()):
     running = service.get('ActiveState') in ('active','activating','deactivating')
     stopping = service.get('ActiveState') == 'deactivating'
     enabled = timer.get('ActiveState') == 'active' and timer.get('UnitFileState') in ('enabled','enabled-runtime')
-    is_due = due(saved, c, now) and all(due(r, t, now) for t, r, _ in others)
+    primary_due = due(primary_saved, c, now)
+    any_due = primary_due or any(due(r, t, now) for t, r, _ in others)
+    is_due = primary_due and all(due(r, t, now) for t, r, _ in others)
     slot = now.replace(hour=c.get('due_hour',18),minute=0,second=0,microsecond=0)
     if now < slot: slot -= timedelta(days=1)
     next_dt = next_check(timer, now) if enabled else None
@@ -284,7 +287,10 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=()):
     elif current.get('state') == 'failed':
         state,headline,reason = 'failure','Backup needs attention','The latest operation failed. Previous saved backups remain available; inspect the private runner logs.'
     elif is_due and current.get('reason') == 'power':
-        state,headline,reason = 'power','Waiting for power','The last check could not confirm external AC power.'
+        if not c.get('require_ac', True) and c.get('min_battery_percent'):
+            state,headline,reason = 'power','Waiting for power',f"Waiting for AC power or at least {c['min_battery_percent']}% battery."
+        else:
+            state,headline,reason = 'power','Waiting for power','The last check could not confirm external AC power.'
     elif is_due and current.get('reason') == 'network':
         state,headline,reason = 'nas','Waiting for network','No backup destination was reachable at the last check.'
     if running:
@@ -303,7 +309,7 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=()):
             else 'Monthly data check overdue' if checked_at else 'Monthly data check not run yet',
         verificationTime=stamp(checked.get('finished'),now) if passed else 'Runs monthly after a backup, on AC power',
         verificationTimeAbsolute=absolute(checked.get('finished'),now) if checked_at else 'Not yet run',
-        canStart=bool(service) and enabled and is_due and not running,serviceRunning=running,managerAvailable=bool(service),
+        canStart=bool(service) and enabled and (is_due or (state == 'failure' and any_due)) and not running,serviceRunning=running,managerAvailable=bool(service),
         timerState='Active' if enabled else 'Disabled or inactive',lastAttempt=stamp(current.get('time'),now),
         lastAttemptAbsolute=absolute(current.get('time'),now),lastCheckTime=current.get('time',''),
         currentActivity=phases.get(current.get('reason'),'Service running'),actionHint='No automatic deletion; inspect logs after failures.',
