@@ -1,11 +1,14 @@
 # Security boundaries
 
 The QML plugin runs unsandboxed inside Omarchy. Its helper reads bounded local
-status and queries systemd; a click takes a fresh preflight and starts one of
-two fixed user units. No server commands, paths or units come from UI text.
+status and queries systemd; a click takes a fresh preflight and starts a fixed
+user unit (`omarchy-backup-now.service` for Borg, or `xps-nas-backup.service`).
+No server commands, paths or units come from UI text.
 
 The optional runner runs as the user. It uses argument arrays, a private
-password file, pinned host keys, a dedicated SSH identity, process-group cleanup,
+password file, pinned host keys, a dedicated SSH identity, graceful PID-first
+signaling with process-group cleanup fallback (`KillMode=mixed`), an optional
+read-only D-Bus signal trigger daemon (`omarchy-backup-trigger.service`),
 and a nonblocking operation lock. Private logs, manifests, restore-browser
 indexes (file names, sizes and times) and restore copies are not release artifacts. Never attach them to public issues without review.
 

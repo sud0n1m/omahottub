@@ -22,6 +22,7 @@ Item {
   property bool slow: false
   property bool restoring: false
   property string restoredPath: ""
+  property string sourceTarget: ""
   property var pendingList: null
   readonly property string archive: archives.length > archiveIndex ? archives[archiveIndex].name : ""
   readonly property var visibleEntries: {
@@ -43,7 +44,10 @@ Item {
     if (listing) { pendingList = request; return }
     listing = true; slow = false; slowTimer.restart()
     listProcess.request = request
-    listProcess.command = [command, "ls", "--archive", name, "--path", folder, "--json"]
+    var cmd = [command, "ls", "--archive", name, "--path", folder]
+    if (sourceTarget !== "") { cmd.push("--target"); cmd.push(sourceTarget) }
+    cmd.push("--json")
+    listProcess.command = cmd
     listProcess.running = true
   }
   function selectArchive(i) {
@@ -65,7 +69,10 @@ Item {
     if (restoring || !archive || relative === "") return
     restoring = true; error = false; restoredPath = ""
     message = "Restoring " + relative.split("/").pop() + "…"
-    restoreProcess.command = [command, "restore", "--archive", archive, "--path", relative, "--json"]
+    var cmd = [command, "restore", "--archive", archive, "--path", relative]
+    if (sourceTarget !== "") { cmd.push("--target"); cmd.push(sourceTarget) }
+    cmd.push("--json")
+    restoreProcess.command = cmd
     restoreProcess.running = true
   }
   function restoreSelected() { if (selected) restore(path === "" ? selected.name : path + "/" + selected.name) }
@@ -103,6 +110,7 @@ Item {
       var value = root.parse(archivesOut, code)
       if (value.error) { root.fail(value.error); return }
       var previous = root.archive
+      root.sourceTarget = typeof value.target === "string" ? value.target : ""
       root.archives = value.archives || []
       var keep = root.archives.findIndex(function(a) { return a.name === previous })
       root.archiveIndex = keep === -1 ? 0 : keep

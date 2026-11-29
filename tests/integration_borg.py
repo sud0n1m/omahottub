@@ -62,11 +62,21 @@ with tempfile.TemporaryDirectory(prefix='omarchy-backup-integration-') as tmp:
  with patch.object(browse,'RESTORED',root/'cli-restored'):done=cli('restore','--archive',second['archive'],'--path','file')
  # Monthly check: real data verification, then a restore drill compared with the unchanged source.
  drilled=watch.drill(c,backup.borg,source);assert drilled['archive']==second['archive'] and drilled['compared']==drilled['sampled']>0 and drilled['mismatches']==0,drilled
- # A second destination receives the same archive and is verified independently.
+ # A second destination receives the same archive via single-walk stdin manifest and is verified independently.
  off=dict(c,name='offsite',repository=str(root/'repository-offsite'),profile='fixture-offsite',receipt='last-success.offsite.json',check='last-check.offsite.json',label='-offsite',verify_days=90)
  backup.borg(off,['init','--encryption=repokey',off['repository']],'init')
- backup.capture(off,source,second['archive'])
+ manifest_file=backup.write_manifest(source,c)
+ try:
+  off_cap=backup.capture(off,source,second['archive'],manifest=manifest_file)
+ finally:
+  manifest_file.unlink(missing_ok=True)
+ assert off_cap['stats']['deduplicated_size']>0
+ off_restored=root/'restored-offsite';off_restored.mkdir();backup.borg(off,['extract',off['repository']+'::'+second['archive']],'restore-offsite',off_restored)
+ assert manifest(off_restored)==expected
  c['targets']=[dict(c,name='nas',receipt='last-success.json',check='last-check.json',label='',verify_days=30),off]
+ with patch.object(backup,'reachable',side_effect=lambda t:t['name']=='offsite'):
+  fallback=cli('archives')
+  assert fallback['target']=='offsite' and fallback['archives'][0]['name']==second['archive'],fallback
  with patch.object(backup,'ac_online',return_value=True):
   out=io.StringIO()
   with patch.object(backup,'config',return_value=c),patch.object(sys,'argv',['omahottub','verify']),contextlib.redirect_stdout(out):backup.main()

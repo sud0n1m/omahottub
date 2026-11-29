@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Optimize travel, sleep, scheduling, restore fallback, and multi-destination
+  execution:
+  - Catch `PrepareForSleep(true)` via a `systemd-inhibit --what=sleep --mode=delay`
+    monitor (`sleep_guard`), switch backup/verify units to `KillMode=mixed`,
+    signal the Borg PID before escalating to `killpg` so SSH stays open to
+    release remote locks cleanly, enable `--checkpoint-interval 300`, and record
+    sleep interruptions calmly without triggering failure alerts.
+  - Skip automatic runs on metered networks/hotspots (`skip_metered`, default
+    `true`), fast-exit `wait_reachable` when NetworkManager reports offline or a
+    captive portal, retry transient SSH/network drops once in-process before
+    alerting after consecutive failures, and add an event-driven trigger daemon
+    (`omahottub trigger` / `omarchy-backup-trigger.service`).
+  - Walk the home snapshot file tree once via `--paths-from-stdin` whenever
+    backing up to multiple destinations, track per-destination status in
+    `destinations.json`, and surface honest verification status in `status.py`.
+  - Support automatic reachable-destination fallback and `--target NAME` across
+    `archives`, `ls`, `restore`, and the QML restore browser (`RestoreView`).
+  - Add `omahottub run --now` / `omarchy-backup-now.service` so panel **Back up
+    now** clicks work on battery, metered networks, or ad-hoc runs.
+
 - Improve reliability while travelling and across dock/Wi-Fi switches:
   - Allow daily backups on battery down to `min_battery_percent` when
     `require_ac` is `false` (ignoring peripheral device batteries), while keeping

@@ -23,7 +23,8 @@ def problems(c,at):
     if (STATE/'cleanup-needed.json').exists():
         found['cleanup']=('Backup snapshot needs cleanup','Backups are paused until the leftover snapshot is removed. Run: omahottub doctor')
     if status.get('state')=='failed':
-        found['failed']=('Backup failed',(status.get('reason') or 'The latest backup or check failed')+'. Earlier backups are still available. Open the Omahottub panel for details.')
+        if not (status.get('transient') is True and status.get('consecutive_failures',2)<2):
+            found['failed']=('Backup failed',(status.get('reason') or 'The latest backup or check failed')+'. Earlier backups are still available. Open the Omahottub panel for details.')
     targets=c.get('targets') or [dict(c,name='nas',receipt='last-success.json',check='last-check.json')]
     saved={t['name']:when(read(STATE/t['receipt'],{}).get('finished')) for t in targets}
     newest=max([x for x in saved.values() if x],default=None)

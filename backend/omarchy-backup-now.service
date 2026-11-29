@@ -1,0 +1,13 @@
+[Unit]
+Description=Omarchy Backup alpha — manual immediate backup
+OnFailure=omarchy-backup-watch.service
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-backup run --now
+TimeoutStartSec=5h
+TimeoutStopSec=90s
+KillMode=mixed
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+# NoNewPrivileges intentionally omitted: only the fixed snapshot helper uses sudo.

@@ -131,7 +131,7 @@ Item {
   }
   Process {
     id: startProcess
-    command: ["systemctl", "--user", "start", "--no-block", root.status.backend === "borg" ? "omarchy-backup.service" : "xps-nas-backup.service"]
+    command: ["systemctl", "--user", "start", "--no-block", root.status.backend === "borg" ? "omarchy-backup-now.service" : "xps-nas-backup.service"]
     stdout: StdioCollector { waitForEnd: true }
     onExited: function(code) {
       startGuard.stop()

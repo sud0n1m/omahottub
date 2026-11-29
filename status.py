@@ -247,7 +247,7 @@ def legacy_main():
     print(json.dumps(data, ensure_ascii=False))
 
 
-def borg_view(current, receipt, check, c, service, timer, now, extra=()):
+def borg_view(current, receipt, check, c, service, timer, now, extra=(), dest_status=None, now_service=None, trigger=None):
     # Keep saved evidence independent of later failed, skipped or checking runs.
     from backend.backup import due
     primary_saved = receipt if isinstance(receipt, dict) and receipt.get('profile') == c['profile'] else {}
@@ -268,22 +268,24 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=()):
     passed = bool(checked_at and checked_at <= now and now - checked_at <= timedelta(days=c.get('verify_days', 30) + 5))
     drill = checked.get('drill') if isinstance(checked.get('drill'), dict) else {}
     current = current if isinstance(current, dict) and current.get('profile') == c['profile'] else {}
-    service = service or {}; timer = timer or {}
-    running = service.get('ActiveState') in ('active','activating','deactivating')
-    stopping = service.get('ActiveState') == 'deactivating'
+    service_loaded = bool(service or now_service)
+    service = service or {}; timer = timer or {}; now_service = now_service or {}
+    running = any(s.get('ActiveState') in ('active','activating','deactivating') for s in (service, now_service))
+    stopping = any(s.get('ActiveState') == 'deactivating' for s in (service, now_service))
     enabled = timer.get('ActiveState') == 'active' and timer.get('UnitFileState') in ('enabled','enabled-runtime')
     primary_due = due(primary_saved, c, now)
-    any_due = primary_due or any(due(r, t, now) for t, r, _ in others)
     is_due = primary_due and all(due(r, t, now) for t, r, _ in others)
     slot = now.replace(hour=c.get('due_hour',18),minute=0,second=0,microsecond=0)
     if now < slot: slot -= timedelta(days=1)
     next_dt = next_check(timer, now) if enabled else None
-    phases = {'snapshot':'Freezing files','backup':'Saving changed data','verify':'Checking repository','drill':'Restore drill'}
+    phases = {'snapshot':'Freezing files','scan':'Scanning files','backup':'Saving changed data','verify':'Checking repository','drill':'Restore drill'}
     state = 'due' if is_due else 'complete'
     headline = 'Backup due' if is_due else 'Backup complete'
     reason = 'A backup is due. Requires configured power and repository access.' if is_due else 'Your daily backup is saved. The next check runs automatically.'
-    if not service or not enabled:
+    if not service_loaded or not enabled:
         state,headline,reason = 'manager','Automatic checks unavailable','Finish setup and enable the backup timer when recovery is verified.'
+    elif current.get('state') == 'failed' and current.get('transient') is True and current.get('consecutive_failures', 2) < 2:
+        state,headline,reason = 'interrupted','Temporary connection drop','A destination lost its connection and will retry automatically at the next check.'
     elif current.get('state') == 'failed':
         state,headline,reason = 'failure','Backup needs attention','The latest operation failed. Previous saved backups remain available; inspect the private runner logs.'
     elif is_due and current.get('reason') == 'power':
@@ -291,6 +293,10 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=()):
             state,headline,reason = 'power','Waiting for power',f"Waiting for AC power or at least {c['min_battery_percent']}% battery."
         else:
             state,headline,reason = 'power','Waiting for power','The last check could not confirm external AC power.'
+    elif is_due and current.get('reason') == 'metered':
+        state,headline,reason = 'metered','Paused on metered network','Automatic backups pause on hotspots and metered connections. Use Back up now to run anyway.'
+    elif is_due and current.get('reason') == 'interrupted':
+        state,headline,reason = 'interrupted','Paused for sleep','The previous backup stopped cleanly when the laptop went to sleep and will resume automatically.'
     elif is_due and current.get('reason') == 'network':
         state,headline,reason = 'nas','Waiting for network','No backup destination was reachable at the last check.'
     if running:
@@ -298,6 +304,30 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=()):
         reason = 'Waiting for the operation to stop.' if stopping else phases.get(current.get('reason'),'Checking service status')
     elif current.get('state') == 'running':
         state,headline,reason = 'failure','Backup needs attention','The previous operation stopped without a confirmed outcome. Inspect the runner logs and snapshot cleanup.'
+    dest_lines = []
+    if others:
+        for dname, rec in [(c.get('name', 'nas'), primary_saved)] + [(t['name'], r) for t, r, _ in others]:
+            line = f"{dname}: {stamp(rec.get('finished'), now) if rec else 'None recorded'}"
+            ds = dest_status.get(dname) if isinstance(dest_status, dict) else None
+            if isinstance(ds, dict) and ds.get('state') in ('failed', 'interrupted', 'skipped') and ds.get('reason') and ds.get('reason') != 'covered':
+                ds_time = parse_time(ds.get('time'))
+                rec_time = parse_time(rec.get('finished')) if rec else None
+                if not rec_time or (ds_time and ds_time > rec_time):
+                    line += f" ({ds['state']}: {ds['reason']})"
+            dest_lines.append(line)
+    recovery_lines = []
+    for dname, prof, chk in [(c.get('name', 'nas'), c['profile'], check)] + [(t['name'], t['profile'], k) for t, _, k in others]:
+        valid_chk = chk if isinstance(chk, dict) and chk.get('profile') == prof else {}
+        chk_at = parse_time(valid_chk.get('finished'))
+        if chk_at and chk_at <= now:
+            kd = valid_chk.get('drill') if isinstance(valid_chk.get('drill'), dict) else {}
+            if kd:
+                recovery_lines.append(f"{dname} verify: {stamp(valid_chk['finished'], now)} ({kd.get('compared', 0)}/{kd.get('sampled', 0)} drill files matched)")
+            else:
+                recovery_lines.append(f"{dname} verify: {stamp(valid_chk['finished'], now)}")
+        else:
+            recovery_lines.append(f"{dname} verify: not run yet")
+    timer_state = 'Active (event + timer)' if (enabled and trigger and trigger.get('ActiveState') == 'active') else ('Active' if enabled else 'Disabled or inactive')
     return dict(backend='borg',state=state,headline=headline,reason=reason,
         lastSuccess=stamp(saved.get('finished'),now) if saved else 'None recorded',
         lastSuccessAbsolute=absolute(saved.get('finished'),now) if saved else 'None recorded',
@@ -309,13 +339,14 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=()):
             else 'Monthly data check overdue' if checked_at else 'Monthly data check not run yet',
         verificationTime=stamp(checked.get('finished'),now) if passed else 'Runs monthly after a backup, on AC power',
         verificationTimeAbsolute=absolute(checked.get('finished'),now) if checked_at else 'Not yet run',
-        canStart=bool(service) and enabled and (is_due or (state == 'failure' and any_due)) and not running,serviceRunning=running,managerAvailable=bool(service),
-        timerState='Active' if enabled else 'Disabled or inactive',lastAttempt=stamp(current.get('time'),now),
+        recoverySummary='\n'.join(recovery_lines),
+        canStart=service_loaded and not running,serviceRunning=running,managerAvailable=service_loaded,
+        timerState=timer_state,lastAttempt=stamp(current.get('time'),now),
         lastAttemptAbsolute=absolute(current.get('time'),now),lastCheckTime=current.get('time',''),
-        currentActivity=phases.get(current.get('reason'),'Service running'),actionHint='No automatic deletion; inspect logs after failures.',
+        currentActivity=phases.get(current.get('reason'),'Service running'),
+        actionHint='Runs immediately, overriding automatic battery and metered pauses.',
         retention='All archives retained. Automatic pruning and compaction are disabled.',
-        destinations='\n'.join([f"{c.get('name','nas')}: {stamp(receipt.get('finished'),now) if isinstance(receipt,dict) and receipt.get('profile')==c['profile'] else 'None recorded'}"]
-            + [f"{t['name']}: {stamp(r.get('finished'),now) if r else 'None recorded'}" for t, r, _ in others]) if others else '')
+        destinations='\n'.join(dest_lines))
 
 
 def main():
@@ -325,6 +356,8 @@ def main():
         from backend.common import config, read, STATE as borg_state
         c=config(candidate)
         service=unit_properties('omarchy-backup.service')
+        now_service=unit_properties('omarchy-backup-now.service')
+        trigger=unit_properties('omarchy-backup-trigger.service')
         try:
             with (borg_state/'runner.lock').open('r') as lock:
                 try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -332,7 +365,8 @@ def main():
         except FileNotFoundError:pass
         extra=[(t,read(borg_state/t['receipt'],{}),read(borg_state/t['check'],{})) for t in c['targets'][1:]]
         data=borg_view(read(borg_state/'status.json',{}),read(borg_state/'last-success.json',{}),read(borg_state/'last-check.json',{}),c,
-            service,unit_properties('omarchy-backup.timer'),datetime.now().astimezone(),extra)
+            service,unit_properties('omarchy-backup.timer'),datetime.now().astimezone(),extra,
+            dest_status=read(borg_state/'destinations.json',{}),now_service=now_service,trigger=trigger)
     except Exception:
         data=dict(backend='borg',state='unavailable',headline='Backup setup needs attention',reason='Could not read the Borg configuration or local status.',canStart=False,managerAvailable=False)
     print(json.dumps(data,ensure_ascii=False))

@@ -22,9 +22,9 @@ def clean_path(value):
     return '/'.join(parts)
 
 def archives(c,borg):
-    rows=json.loads(borg(c,['list','--json','--lock-wait','30',c['repository']],'archives'))['archives']
+    rows=json.loads(borg(c,['list','--json','--lock-wait','30',c['repository']],'archives'+c.get('label','')))['archives']
     found=sorted(({'name':x['name'],'time':x['time']} for x in rows if ARCHIVE.fullmatch(x.get('name',''))),key=lambda x:x['name'],reverse=True)
-    write(STATE/'archives.json',{'archives':found})
+    write(STATE/'archives.json',{'target':c.get('name','nas'),'archives':found})
     return found
 
 def index_path(name):return STATE/'index'/(archive_name(name)+'.sqlite')
@@ -34,7 +34,7 @@ def build_index(c,borg,name,lines=None):
     tmp=target.with_suffix('.tmp');tmp.unlink(missing_ok=True)
     listing=None
     if lines is None:
-        listing=borg(c,['list','--json-lines','--lock-wait','30',c['repository']+'::'+name],'index',output=False);lines=listing.open('rb')
+        listing=borg(c,['list','--json-lines','--lock-wait','30',c['repository']+'::'+name],'index'+c.get('label',''),output=False);lines=listing.open('rb')
     try:
         with sqlite3.connect(tmp) as db:
             db.execute('CREATE TABLE entries(parent TEXT NOT NULL,name TEXT NOT NULL,type TEXT NOT NULL,size INTEGER,mtime TEXT,PRIMARY KEY(parent,name)) WITHOUT ROWID')
@@ -108,5 +108,5 @@ def restore(c,borg,name,path,base=None):
     if shutil.disk_usage(existing).free<size+HEADROOM:raise ValueError('Not enough free space to restore %.1f GB and keep 1 GB spare'%(size/1e9))
     root.mkdir(parents=True,exist_ok=True,mode=0o700)
     # pp: keeps names like 'sh:*' literal; Borg would otherwise treat them as patterns.
-    borg(c,['extract','--lock-wait','30',c['repository']+'::'+name,'pp:'+path],'restore',root)
+    borg(c,['extract','--lock-wait','30',c['repository']+'::'+name,'pp:'+path],'restore'+c.get('label',''),root)
     return root/path

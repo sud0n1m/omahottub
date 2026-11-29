@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Unprivileged Borg runner. Snapshot privileges are confined to snapshot.py."""
-import argparse,contextlib,fcntl,ipaddress,json,os,re,shlex,shutil,signal,socket,subprocess,sys,time,uuid
+import argparse,contextlib,fcntl,ipaddress,json,os,re,shlex,shutil,signal,socket,subprocess,sys,threading,time,uuid
 from urllib.parse import urlsplit
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from common import CONFIG,STATE,config,read,write
+from common import CONFIG,STATE,config,read,selected,write
 import browse,watch
 HELPER='/usr/local/libexec/omarchy-backup/snapshot'
 BOOT=Path('/proc/sys/kernel/random/boot_id')
 MACHINE_ID=Path('/etc/machine-id')
+
+class SleepInterrupt(BaseException):
+    """Raised when logind PrepareForSleep(true) fires so Borg unlocks cleanly before suspend."""
+
+class BackupFailure(RuntimeError):
+    def __init__(self,message,transient=False,consecutive_failures=1):
+        super().__init__(message)
+        self.transient=transient
+        self.consecutive_failures=consecutive_failures
 
 def now():return datetime.now().astimezone().isoformat()
 def due(receipt,c,at=None):
@@ -76,18 +85,33 @@ def environment(c):
 def emit(state,reason,c,**extra):
     write(STATE/'status.json',dict(state=state,reason=reason,time=now(),profile=c['profile'],**extra))
 
-def borg(c,args,label,cwd=None,output=True):
+def borg(c,args,label,cwd=None,output=True,stdin_path=None,sleep_grace_s=9,stop_grace_s=15):
     env=environment(c)
     with (STATE/(label+'.stdout')).open('wb') as out,(STATE/(label+'.stderr')).open('wb') as err:
-        result=subprocess.Popen([c['borg'],*args],cwd=cwd,env=env,stdout=out,stderr=err,start_new_session=True)
-        try:result.wait(timeout=14400)
-        except BaseException:
-            if result.poll() is None:
-                os.killpg(result.pid,signal.SIGTERM)
-                try:result.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    os.killpg(result.pid,signal.SIGKILL);result.wait(timeout=10)
-            raise
+        with (stdin_path.open('rb') if stdin_path is not None else contextlib.nullcontext()) as inp:
+            result=subprocess.Popen([c['borg'],*args],cwd=cwd,env=env,stdin=inp,stdout=out,stderr=err,start_new_session=True)
+            try:result.wait(timeout=14400)
+            except BaseException as exc:
+                if result.poll() is None:
+                    # Signal only the Borg PID first so SSH stays up to flush a checkpoint and release remote locks.
+                    grace=sleep_grace_s if isinstance(exc,SleepInterrupt) else stop_grace_s
+                    first_wait=min(2,grace)
+                    try:result.send_signal(signal.SIGINT)
+                    except ProcessLookupError:pass
+                    try:result.wait(timeout=first_wait)
+                    except subprocess.TimeoutExpired:
+                        try:result.terminate()
+                        except ProcessLookupError:pass
+                        try:result.wait(timeout=max(3,grace-first_wait))
+                        except subprocess.TimeoutExpired:
+                            try:os.killpg(result.pid,signal.SIGTERM)
+                            except ProcessLookupError:pass
+                            try:result.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                try:os.killpg(result.pid,signal.SIGKILL)
+                                except ProcessLookupError:pass
+                                result.wait(timeout=5)
+                raise
     if result.returncode:
         failure_log=STATE/('last-failure-'+label+'.stderr')
         try:
@@ -150,10 +174,72 @@ def reachable(t,timeout=5):
             return s.recv(64).startswith(b'SSH-')
     except OSError:return False
 
+def nm_properties():
+    cmd=shutil.which('gdbus') or '/usr/bin/gdbus'
+    try:
+        out=subprocess.check_output([cmd,'call','--system','--dest','org.freedesktop.NetworkManager',
+            '--object-path','/org/freedesktop/NetworkManager','--method','org.freedesktop.DBus.Properties.GetAll',
+            'org.freedesktop.NetworkManager'],text=True,timeout=3,stderr=subprocess.DEVNULL)
+    except (OSError,subprocess.SubprocessError):return {}
+    props={}
+    for key in ('State','Connectivity','Metered'):
+        m=re.search(r"'%s':\s*<(?:uint32\s+)?(\d+)>"%key,out)
+        if m:props[key]=int(m.group(1))
+    return props
+
+def is_metered(nm=None):
+    nm=nm_properties() if nm is None else nm
+    return nm.get('Metered') in (1,3)
+
+HARD_ERROR_MARKERS=(
+    'permission denied',
+    'host key verification failed',
+    'remote host identification has changed',
+    'failed to create/acquire the lock',
+    'passphrase',
+    'data integrity',
+    'nested subvolume',
+    'no space left on device',
+    'does not exist',
+    'repository already exists',
+    'unencrypted repository',
+)
+TRANSIENT_ERROR_MARKERS=(
+    'connection closed by remote host',
+    'connection reset by peer',
+    'broken pipe',
+    'client_loop: send disconnect',
+    'remote: connection closed',
+    'connection timed out',
+    'operation timed out',
+    'network is unreachable',
+    'no route to host',
+    'temporary failure in name resolution',
+    'could not resolve hostname',
+    'connectionclosed',
+    'packet_write_wait:',
+)
+
+def is_transient_error(text):
+    if not text:return False
+    low=text.lower()
+    if any(m in low for m in HARD_ERROR_MARKERS):return False
+    return any(m in low for m in TRANSIENT_ERROR_MARKERS)
+
+def record_dest(name,state,reason,transient=False,reset_failures=False,increment_failures=False):
+    data=read(STATE/'destinations.json',{})
+    if not isinstance(data,dict):data={}
+    prev=data.get(name) if isinstance(data.get(name),dict) else {}
+    try:prev_streak=int(prev.get('consecutive_failures',0))
+    except (TypeError,ValueError):prev_streak=0
+    streak=0 if reset_failures else (prev_streak+1 if increment_failures else prev_streak)
+    entry={'state':state,'time':now(),'reason':reason,'transient':bool(transient),'consecutive_failures':streak}
+    data[name]=entry;write(STATE/'destinations.json',data);return entry
+
 def wait_reachable(targets,wait_s=0,poll_s=3,settle_s=5):
     ready=[t for t in targets if reachable(t)]
     if ready or wait_s<=0:return ready
-    deadline=time.monotonic()+wait_s
+    start=time.monotonic();deadline=start+wait_s
     while time.monotonic()<deadline:
         step=min(poll_s,max(0.0,deadline-time.monotonic()))
         if step>0:time.sleep(step)
@@ -163,6 +249,10 @@ def wait_reachable(targets,wait_s=0,poll_s=3,settle_s=5):
                 pause=min(settle_s,max(0.0,deadline-time.monotonic()))
                 if pause>0:time.sleep(pause);ready=[t for t in targets if reachable(t)]
             return ready
+        if wait_s>6 and time.monotonic()>=start+6:
+            nm=nm_properties()
+            if nm.get('State') in (10,20):return []
+            if nm.get('Connectivity')==2 and all(not t.get('local_subnets') for t in targets):return []
     return []
 
 @contextlib.contextmanager
@@ -184,76 +274,209 @@ def inhibit_idle(why='Backup in progress'):
                 try:proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:proc.kill();proc.wait()
 
+class _SleepGuardState:
+    def __init__(self):self.armed=True;self.triggered=False
+    def disarm(self):self.armed=False
+
+@contextlib.contextmanager
+def sleep_guard(why='Backup in progress'):
+    guard=_SleepGuardState()
+    dbus_bin=shutil.which('dbus-monitor')
+    inhibit_bin=shutil.which('systemd-inhibit')
+    can_signal=threading.current_thread() is threading.main_thread()
+    proc=None;reader=None;prev_sig=None;main_pid=os.getpid()
+    if can_signal:
+        prev_sig=signal.getsignal(signal.SIGUSR1)
+        def on_sleep(signum,frame):
+            if guard.armed:
+                guard.armed=False;guard.triggered=True
+                raise SleepInterrupt('System preparing for sleep')
+        signal.signal(signal.SIGUSR1,on_sleep)
+    with inhibit_idle(why):
+        if can_signal and dbus_bin and inhibit_bin:
+            try:
+                proc=subprocess.Popen(
+                    [inhibit_bin,'--what=sleep','--who=Omahottub','--why='+why,'--mode=delay',
+                     dbus_bin,'--system',"type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"],
+                    stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                    text=True,bufsize=1,start_new_session=True)
+            except OSError:proc=None
+        if proc is not None and proc.stdout is not None:
+            def watch_sleep():
+                in_prepare=False
+                try:
+                    for raw in proc.stdout:
+                        line=raw.rstrip('\r\n')
+                        if line.startswith('signal ') or line.startswith('method '):
+                            in_prepare='member=PrepareForSleep' in line
+                        elif in_prepare and 'boolean true' in line:
+                            in_prepare=False
+                            if guard.armed:
+                                try:os.kill(main_pid,signal.SIGUSR1)
+                                except OSError:pass
+                except (OSError,ValueError):pass
+            reader=threading.Thread(target=watch_sleep,daemon=True)
+            reader.start()
+        try:yield guard
+        finally:
+            guard.disarm()
+            if proc is not None:
+                if proc.poll() is None:
+                    try:os.killpg(proc.pid,signal.SIGTERM)
+                    except ProcessLookupError:pass
+                    try:proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        try:os.killpg(proc.pid,signal.SIGKILL)
+                        except ProcessLookupError:pass
+                        try:proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:pass
+                if proc.stdout is not None:
+                    try:proc.stdout.close()
+                    except OSError:pass
+            if reader is not None:reader.join(timeout=1)
+            if can_signal and prev_sig is not None:signal.signal(signal.SIGUSR1,prev_sig)
+
 def check_version(c):
     version=subprocess.check_output([c['borg'],'--version'],text=True,timeout=10)
     # The first word is the executable's own name, e.g. 'borg-1.4.5 1.4.5' for a pinned download.
     if not re.fullmatch(r'\S+ 1\.4\.\d+\s*',version):raise SystemExit('This alpha requires Borg 1.4.x')
 
-def run(c,before_snapshot=None):
+def write_manifest(source,c):
+    manifest=STATE/'capture-paths.nul';tmp=manifest.with_suffix('.tmp')
+    try:
+        with tmp.open('wb') as f:
+            for rel in selected(source,c):f.write(os.fsencode(rel)+b'\0')
+        tmp.chmod(0o600);os.replace(tmp,manifest)
+        return manifest
+    except BaseException:
+        tmp.unlink(missing_ok=True);raise
+
+def _stderr_for(t,err):
+    err_file=STATE/('backup'+t.get('label','')+'.stderr')
+    try:text=err_file.read_text(errors='replace') if err_file.is_file() else ''
+    except OSError:text=''
+    return text or str(err)
+
+def _save_dest(t,dest,name,receipt):
+    record_dest(dest,'saved','saved',reset_failures=True)
+    if isinstance(receipt,dict):
+        new_gb=(receipt.get('stats') or {}).get('deduplicated_size',0)/1e9
+        print(f"Saved {dest}: {name} ({receipt.get('duration_s',0):.1f}s, {new_gb:.2f} GB new)",flush=True)
+    else:
+        print(f"Saved {dest}: {name}",flush=True)
+
+def run(c,before_snapshot=None,manual=False,retry_wait_s=15):
     if (STATE/'cleanup-needed.json').exists():raise RuntimeError('Snapshot cleanup requires attention; clean up and run doctor')
-    pending=[t for t in c.get('targets',[c]) if due(read(STATE/t.get('receipt','last-success.json'),{}),t)]
+    if manual:pending=list(c.get('targets',[c]))
+    else:pending=[t for t in c.get('targets',[c]) if due(read(STATE/t.get('receipt','last-success.json'),{}),t)]
     if not pending:emit('skipped','covered',c);print('Skipped: already covered',flush=True);return
-    if not power_ok(c):
+    if not manual and not power_ok(c):
         emit('skipped','power',c)
         if c.get('require_ac',True):print('Skipped: waiting for power (AC required)',flush=True)
         else:
             pct=battery_percent()
             print(f"Skipped: waiting for power (battery {pct if pct is not None else '?'}% < {c.get('min_battery_percent')}%)",flush=True)
         return
-    ready=wait_reachable(pending,c.get('network_wait_seconds',0))
+    if not manual and c.get('skip_metered',False) and is_metered():
+        for t in pending:record_dest(t.get('name','nas'),'skipped','metered')
+        emit('skipped','metered',c);print('Skipped: metered network',flush=True);return
+    ready=wait_reachable(pending,0 if manual else c.get('network_wait_seconds',0))
     if not ready:
+        for t in pending:record_dest(t.get('name','nas'),'skipped','unreachable')
         emit('skipped','network',c)
         print('Skipped: no reachable destination (due: '+', '.join(t.get('name','nas') for t in pending)+')',flush=True)
         return
     ready_names={t.get('name','nas') for t in ready}
     for t in pending:
-        if t.get('name','nas') not in ready_names:print('Skipped destination '+t.get('name','nas')+': unreachable',flush=True)
+        dest=t.get('name','nas')
+        if dest not in ready_names:
+            record_dest(dest,'skipped','unreachable')
+            print('Skipped destination '+dest+': unreachable',flush=True)
     if before_snapshot:before_snapshot()
-    made=False;failed=[]
-    with inhibit_idle('Backup in progress'):
+    made=False;manifest=None;failed=[];failed_info=[];interrupted=False;current_idx=0
+    with sleep_guard('Backup in progress') as guard:
         try:
             emit('running','snapshot',c)
             # The root helper never executes this user-owned runner.
             source=Path(create_snapshot());made=True
             expected=Path('/var/lib/omarchy-backup/home')/Path.home().name
             if source!=expected:raise RuntimeError('Unexpected snapshot path')
+            if len(ready)>1 and source.is_dir():
+                emit('running','scan',c)
+                manifest=write_manifest(source,c)
             # One frozen snapshot feeds every destination, so their archives match.
             name='home-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8]
-            for t in ready:
-                dest=t.get('name','nas')
+            for idx,t in enumerate(ready):
+                current_idx=idx;dest=t.get('name','nas')
                 emit('running','backup',c,destination=dest)
                 try:
-                    receipt=capture(t,source,name)
-                    if isinstance(receipt,dict):
-                        new_gb=(receipt.get('stats') or {}).get('deduplicated_size',0)/1e9
-                        print(f"Saved {dest}: {name} ({receipt.get('duration_s',0):.1f}s, {new_gb:.2f} GB new)",flush=True)
-                    else:
-                        print(f"Saved {dest}: {name}",flush=True)
+                    receipt=capture(t,source,name,manifest=manifest) if manifest is not None else capture(t,source,name)
+                    _save_dest(t,dest,name,receipt)
                 except Exception as e:
-                    failed.append(dest)
+                    transient=is_transient_error(_stderr_for(t,e))
+                    if transient and retry_wait_s>=0:
+                        print(f"Transient error on {dest}; retrying once in {retry_wait_s}s...",flush=True)
+                        if retry_wait_s>0:time.sleep(retry_wait_s)
+                        if reachable(t):
+                            try:
+                                receipt=capture(t,source,name,manifest=manifest) if manifest is not None else capture(t,source,name)
+                                _save_dest(t,dest,name,receipt)
+                                continue
+                            except Exception as e2:
+                                e=e2;transient=is_transient_error(_stderr_for(t,e))
+                        else:
+                            print(f"Transient error on {dest}; destination no longer reachable",flush=True)
+                    entry=record_dest(dest,'failed','temporary connection drop' if transient else 'failed',transient=transient,increment_failures=True)
+                    failed.append(dest);failed_info.append(entry)
                     print(f"Failed {dest}: {e}",flush=True)
+        except SleepInterrupt:
+            guard.disarm();interrupted=True
+            for t in ready[current_idx:]:record_dest(t.get('name','nas'),'interrupted','sleep')
         finally:
+            guard.disarm()
+            if manifest is not None:manifest.unlink(missing_ok=True)
             if made:
                 try:snapshot('delete')
                 except BaseException:
                     write(STATE/'cleanup-needed.json',{'time':now()})
                     raise
-    if failed:raise RuntimeError('Backup failed for '+', '.join(failed)+'; inspect private backup logs')
+    if interrupted:
+        emit('skipped','interrupted',c);print('Interrupted: system preparing for sleep',flush=True);return
+    if failed:
+        all_transient=all(x['transient'] for x in failed_info)
+        max_streak=max(x['consecutive_failures'] for x in failed_info)
+        raise BackupFailure('Backup failed for '+', '.join(failed)+'; inspect private backup logs',transient=all_transient,consecutive_failures=max_streak)
     emit('success','saved',c)
 
-def capture(c,source,name):
-    write(STATE/'capture-config.json',c)
-    output=borg(c,['create','--json','--compression','zstd,3','--lock-wait','30','--paths-from-command','--paths-delimiter','\\0',c['repository']+'::'+name,'--','/usr/bin/python3','-I',str(Path(__file__).with_name('paths.py')),str(STATE/'capture-config.json')],'backup'+c.get('label',''),source)
+def capture(c,source,name,manifest=None):
+    if manifest is not None:
+        output=borg(c,['create','--json','--compression','zstd,3','--lock-wait','30','--checkpoint-interval','300','--paths-from-stdin','--paths-delimiter','\\0',c['repository']+'::'+name],'backup'+c.get('label',''),source,stdin_path=manifest)
+    else:
+        write(STATE/'capture-config.json',c)
+        output=borg(c,['create','--json','--compression','zstd,3','--lock-wait','30','--checkpoint-interval','300','--paths-from-command','--paths-delimiter','\\0',c['repository']+'::'+name,'--','/usr/bin/python3','-I',str(Path(__file__).with_name('paths.py')),str(STATE/'capture-config.json')],'backup'+c.get('label',''),source)
     archive=json.loads(output)['archive']
     receipt={'archive':name,'finished':now(),'profile':c['profile'],'destination':c.get('name','nas'),'duration_s':archive['duration'],'stats':archive['stats']}
     # Saved evidence survives a later snapshot cleanup or verification failure.
     write(STATE/c.get('receipt','last-success.json'),receipt)
     return receipt
 
+def pick_target(c,name=None):
+    all_targets=c.get('targets',[c])
+    if name:
+        for t in all_targets:
+            if t.get('name','nas')==name:return t
+        raise ValueError('Unknown backup target: '+name)
+    for t in all_targets:
+        if reachable(t):return t
+    raise RuntimeError('No backup destination is reachable')
+
 def main():
     os.umask(0o077)
-    parser=argparse.ArgumentParser();parser.add_argument('action',choices=['doctor','init','run','check','verify','watch','restore','export-key','archives','ls']);parser.add_argument('--archive');parser.add_argument('--path');parser.add_argument('--destination',type=Path);parser.add_argument('--json',action='store_true');a=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('action',choices=['doctor','init','run','check','verify','watch','restore','export-key','archives','ls','trigger']);parser.add_argument('--archive');parser.add_argument('--path');parser.add_argument('--destination',type=Path);parser.add_argument('--target');parser.add_argument('--now',action='store_true');parser.add_argument('--json',action='store_true');a=parser.parse_args()
     STATE.mkdir(parents=True,exist_ok=True,mode=0o700)
+    if a.action=='trigger':
+        import trigger
+        trigger.run_daemon();return
     c=config()
     # Browsing an already-indexed archive is local: no lock, NAS or Borg needed.
     if a.action=='ls' and browse.indexed(browse.archive_name(a.archive)):return show(browse.listing(a.archive,a.path or ''),a.json)
@@ -277,46 +500,60 @@ def main():
                 print('Config, local credentials and snapshot helper ready; NAS access not tested.')
             elif a.action=='init':
                 borg(c,['init','--encryption=repokey',c['repository']],'init');print('Encrypted repository initialized. Export its key before scheduling.')
-            elif a.action=='run':run(c,before_snapshot=lambda:check_version(c))
+            elif a.action=='run':run(c,before_snapshot=lambda:check_version(c),manual=a.now)
             elif a.action=='check':
                 emit('running','verify',c);borg(c,['check','--verify-data','--lock-wait','30',c['repository']],'check')
                 write(STATE/'last-check.json',{'finished':now(),'profile':c['profile']});emit('success','verified',c)
             elif a.action=='verify':
-                failed=[]
-                with inhibit_idle('Backup verification in progress'):
-                    for t in c.get('targets',[c]):
-                        if not watch.verify_due(t) or not reachable(t):continue
-                        try:
-                            emit('running','verify',c,destination=t.get('name','nas'));borg(t,['check','--verify-data','--lock-wait','30',t['repository']],'check'+t.get('label',''))
-                            emit('running','drill',c,destination=t.get('name','nas'));result=watch.drill(t,borg)
-                            write(STATE/t.get('check','last-check.json'),{'finished':now(),'profile':t['profile'],'drill':result})
-                            print('%s: data check passed; restore drill compared %d of %d sampled files with 0 mismatches.'%(t.get('name','nas'),result['compared'],result['sampled']))
-                        except Exception as e:failed.append(t.get('name','nas'));print('%s: %s'%(t.get('name','nas'),e))
+                failed=[];interrupted=False
+                with sleep_guard('Backup verification in progress') as guard:
+                    try:
+                        for t in c.get('targets',[c]):
+                            if not watch.verify_due(t) or not reachable(t):continue
+                            try:
+                                emit('running','verify',c,destination=t.get('name','nas'));borg(t,['check','--verify-data','--lock-wait','30',t['repository']],'check'+t.get('label',''))
+                                emit('running','drill',c,destination=t.get('name','nas'));result=watch.drill(t,borg)
+                                write(STATE/t.get('check','last-check.json'),{'finished':now(),'profile':t['profile'],'drill':result})
+                                print('%s: data check passed; restore drill compared %d of %d sampled files with 0 mismatches.'%(t.get('name','nas'),result['compared'],result['sampled']))
+                            except Exception as e:failed.append(t.get('name','nas'));print('%s: %s'%(t.get('name','nas'),e))
+                    except SleepInterrupt:
+                        guard.disarm();interrupted=True
+                if interrupted:
+                    emit('skipped','interrupted',c);print('Interrupted: system preparing for sleep',flush=True);return
                 if failed:raise RuntimeError('Data check failed for '+', '.join(failed))
                 emit('success','verified',c)
             elif a.action=='export-key':
                 if not a.destination or a.destination.exists():raise ValueError('Choose a new destination for the encrypted key export')
-                borg(c,['key','export',c['repository'],str(a.destination.absolute())],'export-key');print('Exported encrypted key. Store it and the password off this machine.')
-            elif a.action=='archives':show({'archives':browse.archives(c,borg)},a.json)
+                t=pick_target(c,a.target) if a.target else c
+                borg(t,['key','export',t['repository'],str(a.destination.absolute())],'export-key'+t.get('label',''));print('Exported encrypted key. Store it and the password off this machine.')
+            elif a.action=='archives':
+                t=pick_target(c,a.target)
+                show({'target':t.get('name','nas'),'archives':browse.archives(t,borg)},a.json)
             elif a.action=='ls':
-                browse.build_index(c,borg,browse.archive_name(a.archive));show(browse.listing(a.archive,a.path or ''),a.json)
+                t=pick_target(c,a.target)
+                browse.build_index(t,borg,browse.archive_name(a.archive));show(browse.listing(a.archive,a.path or ''),a.json)
             elif a.action=='restore' and a.path is not None:
                 if a.destination:raise ValueError('Partial restores always go to ~/Restored/ARCHIVE; omit --destination')
-                if not browse.indexed(browse.archive_name(a.archive)):browse.build_index(c,borg,a.archive)
-                show({'restored':str(browse.restore(c,borg,a.archive,a.path))},a.json)
+                t=pick_target(c,a.target)
+                if not browse.indexed(browse.archive_name(a.archive)):browse.build_index(t,borg,a.archive)
+                show({'target':t.get('name','nas'),'restored':str(browse.restore(t,borg,a.archive,a.path))},a.json)
             elif a.action=='restore':
                 if not a.archive or not re.fullmatch(r'home-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}',a.archive):raise ValueError('Select an exact archive name from last-success.json or Borg list')
                 if not a.destination or a.destination.exists():raise ValueError('Restore requires a new, nonexistent directory')
+                t=pick_target(c,a.target)
                 a.destination.mkdir(parents=True,mode=0o700)
-                borg(c,['extract',c['repository']+'::'+a.archive],'restore',a.destination.absolute())
+                borg(t,['extract',t['repository']+'::'+a.archive],'restore'+t.get('label',''),a.destination.absolute())
                 print('Extracted. Verify files and application recovery before using them; foreign ownership may map to your user.')
-        except BaseException:
+        except BaseException as exc:
             # Runner errors name destinations and private log files, never paths or secrets.
-            if a.action in ['run','check','verify']:emit('failed',str(sys.exc_info()[1]) if sys.exc_info()[0] is RuntimeError else 'operation failed; inspect private runner logs',c)
+            if a.action in ['run','check','verify']:
+                extra={'transient':exc.transient,'consecutive_failures':exc.consecutive_failures} if isinstance(exc,BackupFailure) else {}
+                emit('failed',str(exc) if isinstance(exc,RuntimeError) else 'operation failed; inspect private runner logs',c,**extra)
             raise
 def show(value,as_json):
     if as_json:print(json.dumps(value));return
     if 'archives' in value:
+        if value.get('target'):print('Source: '+value['target'],file=sys.stderr)
         for x in value['archives']:print(x['time'][:16].replace('T',' '),x['name'])
     elif 'entries' in value:
         for x in value['entries']:print(('%12s '%('-' if x['type']=='d' else x['size']))+x['name']+('/' if x['type']=='d' else ''))

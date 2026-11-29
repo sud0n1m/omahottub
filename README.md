@@ -74,11 +74,13 @@ foreign ownership to the restoring user; Borg retains original IDs in metadata.
 ```sh
 omahottub doctor
 omahottub run                 # only if daily slot is due and eligible
+omahottub run --now           # immediate run overriding power, metered and due gates
 omahottub check               # explicit full repository data check
 omahottub verify              # monthly data check + restore drill, only when due
 omahottub watch               # notify about failed, stopped or unchecked backups
+omahottub trigger             # event-driven daemon (wake, network, AC plug)
 omahottub export-key --destination /a/new/private/key-export
-omahottub restore --archive home-YYYYMMDDTHHMMSSZ-1234abcd --destination /a/new/restore
+omahottub restore --archive home-YYYYMMDDTHHMMSSZ-1234abcd --destination /a/new/restore --target offsite
 ```
 
 ### More than one destination
@@ -94,24 +96,33 @@ Add others, for example an off-site Borg host, under `destinations`:
 ]
 ```
 
-Each run takes one snapshot and saves the same archive to every destination that
-is due. A destination that cannot be reached, for example the home NAS while
-travelling, is skipped instead of failing. Set `local_subnets` (CIDR list, such
-as `["10.0.0.0/23"]`) on a LAN-only destination so away networks with overlapping
+Each run takes one snapshot and walks the file tree once when backing up to
+more than one destination (`capture-paths.nul` via `--paths-from-stdin`). A
+destination that cannot be reached, for example the home NAS while travelling,
+is skipped instead of failing. Set `local_subnets` (CIDR list, such as
+`["10.0.0.0/23"]`) on a LAN-only destination so away networks with overlapping
 RFC1918 addresses or Tailscale routes skip it instead of failing SSH auth. If
-one destination fails, the others still run, and the failure alert names it.
-`password_file` defaults to the primary's.
+one destination fails, the others still run, and transient connection drops
+retry once automatically before counting toward failure alerts. `password_file`
+defaults to the primary's.
 
 On laptops that travel, set `"require_ac": false` with `"min_battery_percent": 30`
 to allow daily backups on battery while keeping `verify` AC-gated by default
-(`"verify_require_ac": true`). The timer runs every 15 minutes (`*:00/15`) and
-waits up to `network_wait_seconds` (default 30) after wake for network
-interfaces to settle, while blocking idle suspend (not lid-close sleep) during
-active backups. `verify` checks each destination on its own schedule (off-site
-default: every 90 days, since a full check downloads the repository). `watch`
-reports "stopped" only when no destination has saved for `stale_hours`, and
-separately when one destination is more than 8 days behind. The restore browser
-and `restore` use the primary repository.
+(`"verify_require_ac": true`). Automatic runs skip metered connections and
+hotspots by default (`"skip_metered": true`; mark phone hotspots metered in
+NetworkManager if needed). The timer runs every 15 minutes (`*:00/15`), and the
+optional `omarchy-backup-trigger.service` daemon triggers immediately on wake,
+unmetered connectivity, or AC plug without polling offline networks. Active
+runs hold both an idle blocker and a sleep delay inhibitor (`systemd-inhibit`),
+enable 5-minute Borg checkpoints (`--checkpoint-interval 300`), and cleanly
+release local and remote Borg locks before suspend when the lid closes. Click
+**Back up now** in the panel (`omarchy-backup-now.service`) to run immediately
+even on battery or metered networks. `verify` checks each destination on its
+own schedule (off-site default: every 90 days, since a full check downloads the
+repository). `watch` reports "stopped" only when no destination has saved for
+`stale_hours`, and separately when one destination is more than 8 days behind.
+The restore browser and `restore` pick the first reachable destination (falling
+back to off-site when travelling), or an explicit `--target NAME`.
 
 ### Getting a file or folder back
 
@@ -122,7 +133,7 @@ you in the same folder, or the nearest one that existed then. A notification
 offers **Show in Files** when a restore finishes. The same steps from a terminal:
 
 ```sh
-omahottub archives                                   # newest first
+omahottub archives --target offsite                  # newest first (auto-falls back if omitted)
 omahottub ls --archive home-YYYYMMDDTHHMMSSZ-1234abcd --path Projects
 omahottub restore --archive home-YYYYMMDDTHHMMSSZ-1234abcd --path Projects/app
 ```
@@ -150,7 +161,7 @@ lasts; once it clears, the next occurrence notifies immediately. It reads only
 local state, so it works offline. The backup and verify units also run it on failure.
 
 ```sh
-systemctl --user enable --now omarchy-backup-watch.timer omarchy-backup-verify.timer
+systemctl --user enable --now omarchy-backup-trigger.service omarchy-backup-watch.timer omarchy-backup-verify.timer
 ```
 A successful extract does not automatically claim application or full restore
 verification. The panel never promotes experiment results to production evidence.

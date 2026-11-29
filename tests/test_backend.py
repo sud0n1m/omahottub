@@ -1,4 +1,4 @@
-import contextlib,importlib.util,io,json,os,socket,stat,subprocess,sys,tempfile,threading,unittest
+import contextlib,importlib.util,io,json,os,signal,socket,stat,subprocess,sys,tempfile,threading,time,unittest
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -170,4 +170,82 @@ class Backend(unittest.TestCase):
     port,t=serve(payload)
     try:self.assertEqual(backup.reachable({'repository':f'ssh://u@127.0.0.1:{port}/repo'},timeout=2),expected)
     finally:t.join(timeout=2)
+ def test_borg_graceful_sleep_interrupt_preserves_child_and_skips_failure_log(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d);state=root/'state';state.mkdir()
+   for name in ['key','password','hosts']:(root/name).write_text('fixture');(root/name).chmod(0o600)
+   ready=state/'ready';sentinel=state/'unlocked';child_alive=state/'child-alive'
+   fake=root/'fake-borg'
+   fake.write_text(
+    '#!/usr/bin/env python3\n'
+    'import os,signal,subprocess,sys,time\n'
+    'from pathlib import Path\n'
+    'child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"])\n'
+    'def handle(s,f):\n'
+    ' try:\n'
+    '  os.kill(child.pid,0);Path(%r).write_text("yes")\n'
+    ' except ProcessLookupError:\n'
+    '  Path(%r).write_text("no")\n'
+    ' Path(%r).write_text("unlocked\\n")\n'
+    ' child.terminate();child.wait();sys.exit(130)\n'
+    'signal.signal(signal.SIGINT,handle)\n'
+    'Path(%r).write_text("ready")\n'
+    'while True: time.sleep(0.1)\n' % (str(child_alive),str(child_alive),str(sentinel),str(ready))
+   )
+   fake.chmod(0o700)
+   c={'borg':str(fake),'ssh_key':str(root/'key'),'password_file':str(root/'password'),'known_hosts':str(root/'hosts')}
+   prev=signal.getsignal(signal.SIGALRM)
+   def raise_sleep(s,f):raise backup.SleepInterrupt('sleep')
+   signal.signal(signal.SIGALRM,raise_sleep)
+   main_pid=os.getpid()
+   def trigger():
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline and not ready.exists():time.sleep(0.02)
+    os.kill(main_pid,signal.SIGALRM)
+   t=threading.Thread(target=trigger,daemon=True);t.start()
+   try:
+    with patch.object(backup,'STATE',state),self.assertRaises(backup.SleepInterrupt):
+     backup.borg(c,['create'],'backup')
+   finally:
+    t.join(timeout=2)
+    signal.signal(signal.SIGALRM,prev)
+   self.assertEqual(sentinel.read_text(),'unlocked\n')
+   self.assertEqual(child_alive.read_text(),'yes')
+   self.assertFalse((state/'last-failure-backup.stderr').exists())
+ def test_run_sleep_interrupt_cleans_snapshot_and_records_calm_state(self):
+  c={'profile':'one','require_ac':False,'name':'nas'}
+  expected='/var/lib/omarchy-backup/home/'+Path.home().name
+  events=[]
+  with tempfile.TemporaryDirectory() as d,patch.object(backup,'STATE',Path(d)),patch.object(backup,'reachable',return_value=True),\
+       patch.object(backup,'read',return_value={}),patch.object(backup,'emit',side_effect=lambda s,r,cfg,**k:events.append((s,r))),\
+       patch.object(backup,'snapshot',side_effect=[expected,'']) as snap,patch.object(backup,'capture',side_effect=backup.SleepInterrupt('sleep')):
+   backup.run(c)
+   self.assertEqual([x.args[0] for x in snap.call_args_list],['create','delete'])
+   self.assertEqual(events[-1],('skipped','interrupted'))
+   dest=json.loads((Path(d)/'destinations.json').read_text())
+   self.assertEqual((dest['nas']['state'],dest['nas']['reason']),('interrupted','sleep'))
+ def test_capture_includes_checkpoint_interval_and_stdin_manifest(self):
+  with tempfile.TemporaryDirectory() as d:
+   state=Path(d);src=state/'src';src.mkdir();manifest=state/'capture-paths.nul';manifest.write_bytes(b'a.txt\x00')
+   c={'profile':'p','repository':'ssh://u@h/r','receipt':'last-success.json'}
+   calls=[]
+   def fake_borg(cfg,args,label,cwd=None,output=True,stdin_path=None,**kw):
+    calls.append((args,stdin_path))
+    return json.dumps({'archive':{'duration':1.0,'stats':{'deduplicated_size':0}}})
+   with patch.object(backup,'STATE',state),patch.object(backup,'borg',side_effect=fake_borg):
+    backup.capture(c,src,'home-20261023T010000Z-0123abcd')
+    backup.capture(c,src,'home-20261023T010000Z-0123abcd',manifest=manifest)
+   self.assertIn('--checkpoint-interval',calls[0][0]);self.assertIn('300',calls[0][0]);self.assertIn('--paths-from-command',calls[0][0]);self.assertIsNone(calls[0][1])
+   self.assertIn('--checkpoint-interval',calls[1][0]);self.assertIn('--paths-from-stdin',calls[1][0]);self.assertEqual(calls[1][1],manifest)
+ def test_manual_now_overrides_due_power_and_metered(self):
+  c={'profile':'one','require_ac':True,'skip_metered':True,'targets':[{'profile':'one','name':'nas','receipt':'last-success.json'}]}
+  expected='/var/lib/omarchy-backup/home/'+Path.home().name
+  with tempfile.TemporaryDirectory() as d,patch.object(backup,'STATE',Path(d)),patch.object(backup,'due',return_value=False),\
+       patch.object(backup,'power_ok',return_value=False),patch.object(backup,'is_metered',return_value=True),\
+       patch.object(backup,'reachable',return_value=True),patch.object(backup,'emit'),\
+       patch.object(backup,'snapshot',side_effect=[expected,'']),patch.object(backup,'capture',return_value={'duration_s':1.0,'stats':{'deduplicated_size':0}}) as cap:
+   backup.run(c,manual=True)
+   self.assertEqual(cap.call_count,1)
+   (Path(d)/'cleanup-needed.json').write_text('{}')
+   with self.assertRaisesRegex(RuntimeError,'cleanup requires attention'):backup.run(c,manual=True)
 if __name__=='__main__':unittest.main()

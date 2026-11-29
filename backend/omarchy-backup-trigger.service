@@ -1,0 +1,12 @@
+[Unit]
+Description=Omarchy Backup alpha — event-driven backup trigger
+After=graphical-session.target
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/omarchy-backup trigger
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+Nice=10
+[Install]
+WantedBy=default.target

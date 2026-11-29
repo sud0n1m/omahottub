@@ -29,6 +29,8 @@ def config(path=CONFIG):
     if type(c.get('due_hour',18)) is not int or not 0<=c.get('due_hour',18)<=23:raise ValueError('due_hour must be 0..23')
     if type(c.get('require_ac',True)) is not bool:raise ValueError('require_ac must be boolean')
     if type(c.get('verify_require_ac',True)) is not bool:raise ValueError('verify_require_ac must be boolean')
+    if type(c.get('skip_metered',True)) is not bool:raise ValueError('skip_metered must be boolean')
+    c['skip_metered']=c.get('skip_metered',True)
     for key,low,high in [('stale_hours',12,24*14),('verify_days',1,365),('min_battery_percent',1,100),('network_wait_seconds',0,120)]:
         if key in c and (type(c[key]) is not int or not low<=c[key]<=high):raise ValueError(key+' must be an integer from %d to %d'%(low,high))
     if 'min_battery_percent' in c and c.get('require_ac',True):raise ValueError('Set require_ac to false when using min_battery_percent')

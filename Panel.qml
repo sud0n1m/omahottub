@@ -23,20 +23,24 @@ Panel {
   readonly property color amber: "#e0af68"
   readonly property color red: "#f7768e"
   readonly property color statusColor: info.state === "failure" || info.state === "due" ? red
-    : info.state === "power" || info.state === "nas" || info.state === "manager" || info.state === "cancelled" || info.state === "stopping" ? amber
+    : info.state === "power" || info.state === "nas" || info.state === "manager" || info.state === "cancelled" || info.state === "stopping" || info.state === "metered" || info.state === "interrupted" ? amber
     : info.state === "running" ? accent : fg
   readonly property string statusSymbol: info.state === "failure" || info.state === "due" ? "⚠"
-    : info.state === "power" || info.state === "nas" || info.state === "manager" || info.state === "cancelled" || info.state === "stopping" ? "Ⅱ" : ""
+    : info.state === "power" || info.state === "nas" || info.state === "manager" || info.state === "cancelled" || info.state === "stopping" || info.state === "metered" || info.state === "interrupted" ? "Ⅱ" : ""
   readonly property string tooltip: "Omahottub: " + (info.headline || "Status unavailable")
     + "\nLast successful: " + (info.lastSuccessAbsolute || "None recorded")
   implicitWidth: iconButton.implicitWidth
   implicitHeight: iconButton.implicitHeight
 
   readonly property string actionHint: backup && backup.commandMessage ? backup.commandMessage
+    : info.backend === "borg" && info.state === "complete" ? "Today’s backup is saved. Click Back up now for an extra snapshot."
     : info.state === "complete" ? "Today’s backup is complete."
+    : info.state === "metered" ? "Paused on metered network. Click Back up now to override."
+    : info.state === "interrupted" ? "Will resume automatically, or click Back up now."
     : info.state === "running" ? "A backup is running. No time estimate yet."
     : info.state === "stopping" ? "Waiting for the backup to stop."
     : info.state === "unavailable" ? "Status unavailable. Last read: " + (backup ? backup.lastRead : "not yet read")
+    : info.backend === "borg" && info.canStart ? (info.actionHint || "Runs immediately, overriding automatic battery and metered pauses.")
     : info.canStart ? "Retry when ready. Requires power and NAS access."
     : info.actionHint || "Waiting for an eligible backup check."
   onDetailsChanged: { scroll.contentY = 0; Qt.callLater(function() { keys.forceActiveFocus() }) }
@@ -233,7 +237,7 @@ Panel {
             DetailText { text: "CHECKS FOR LAST SAVED BACKUP"; font.bold: true }
             DetailText { text: root.info.verificationSummary || (root.info.checksPassed ? "✓ Download + 2 sample restores passed" : "Checks not confirmed"); color: root.info.checksPassed ? root.green : root.amber }
             DetailText { text: root.info.verificationTimeAbsolute || (root.info.checksPassed ? root.info.lastSuccessAbsolute || "Time unknown" : "No verified receipt") }
-            DetailText { text: "Full restore: not recorded\nOff-site recovery: not verified" }
+            DetailText { text: root.info.recoverySummary || "Full restore: not recorded\nOff-site recovery: not verified" }
             Rectangle { width: parent.width; height: 1; color: "#414868" }
             DetailText { visible: !!root.info.destinations; text: "LAST SAVED BY DESTINATION"; font.bold: true }
             DetailText { visible: !!root.info.destinations; text: root.info.destinations || "" }

@@ -95,6 +95,14 @@ Item {
       }
     }
     Text {
+      objectName: "restoreSource"
+      visible: !!view.m.sourceTarget
+      width: parent.width
+      text: "Browsing " + (view.m.sourceTarget || "")
+      textFormat: Text.PlainText; color: view.fg; font.family: view.fontFamily; font.pixelSize: 11
+      horizontalAlignment: Text.AlignHCenter; elide: Text.ElideRight
+    }
+    Text {
       objectName: "restorePath"
       width: parent.width
       text: "~/" + view.shown(view.m.path || "") + (view.m.filter ? "   filter: " + view.m.filter : "")

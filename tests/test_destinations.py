@@ -40,8 +40,14 @@ class Config(unittest.TestCase):
         self.assertEqual(travel['network_wait_seconds'],45)
         self.assertFalse(travel['verify_require_ac'])
     def test_bad_travel_options_refused(self):
-        for bad in [{'min_battery_percent':30},{'require_ac':False,'min_battery_percent':0},{'require_ac':False,'min_battery_percent':101},{'require_ac':False,'min_battery_percent':True},{'verify_require_ac':'yes'},{'network_wait_seconds':-1},{'network_wait_seconds':121},{'local_subnets':'10.0.0.0/23'},{'local_subnets':['not-a-cidr']},{'local_subnets':['']}]:
+        for bad in [{'min_battery_percent':30},{'require_ac':False,'min_battery_percent':0},{'require_ac':False,'min_battery_percent':101},{'require_ac':False,'min_battery_percent':True},{'verify_require_ac':'yes'},{'skip_metered':'yes'},{'skip_metered':1},{'network_wait_seconds':-1},{'network_wait_seconds':121},{'local_subnets':'10.0.0.0/23'},{'local_subnets':['not-a-cidr']},{'local_subnets':['']}]:
             with self.subTest(bad),tempfile.TemporaryDirectory() as d,self.assertRaises(ValueError):write_config(d,**bad)
+    def test_skip_metered_default_and_profile_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            plain=write_config(d);metered=write_config(d,skip_metered=False)
+        self.assertTrue(plain['skip_metered']);self.assertFalse(metered['skip_metered'])
+        self.assertEqual(plain['profile'],metered['profile'])
+        self.assertFalse(metered['targets'][0]['skip_metered'])
 
 class Run(unittest.TestCase):
     def setUp(self):
@@ -103,6 +109,88 @@ class Run(unittest.TestCase):
              patch.object(backup,'reachable',return_value=False):
             self.assertEqual(backup.wait_reachable([nas,off],wait_s=5,poll_s=3,settle_s=5),[])
         self.assertEqual(clock['sleeps'],[3,2])
+    def test_wait_reachable_fast_exits_when_offline_and_waits_when_connecting(self):
+        nas,off=self.c['targets']
+        clock={'now':0.0,'sleeps':[]}
+        def fake_sleep(s):clock['sleeps'].append(s);clock['now']+=s
+        with patch.object(backup.time,'monotonic',side_effect=lambda:clock['now']),patch.object(backup.time,'sleep',side_effect=fake_sleep),\
+             patch.object(backup,'reachable',return_value=False),patch.object(backup,'nm_properties',return_value={'State':20,'Connectivity':1}):
+            self.assertEqual(backup.wait_reachable([nas,off],wait_s=30,poll_s=3,settle_s=5),[])
+        self.assertEqual(clock['sleeps'],[3,3])
+        clock={'now':0.0,'sleeps':[]}
+        seq=[False]*7+[True]
+        with patch.object(backup.time,'monotonic',side_effect=lambda:clock['now']),patch.object(backup.time,'sleep',side_effect=fake_sleep),\
+             patch.object(backup,'reachable',side_effect=lambda t:seq.pop(0)),patch.object(backup,'nm_properties',return_value={'State':40,'Connectivity':1}):
+            got=backup.wait_reachable([nas,off],wait_s=30,poll_s=3,settle_s=0)
+        self.assertEqual([t['name'] for t in got],['offsite'])
+        self.assertEqual(clock['sleeps'],[3,3,3])
+    def test_metered_network_skips_without_snapshot(self):
+        c=dict(self.c,skip_metered=True)
+        sample="({'State': <uint32 70>, 'Connectivity': <uint32 4>, 'Metered': <uint32 1>},)"
+        with patch.object(backup.subprocess,'check_output',return_value=sample):
+            nm=backup.nm_properties()
+            self.assertEqual(nm,{'State':70,'Connectivity':4,'Metered':1})
+            self.assertTrue(backup.is_metered(nm))
+        self.assertTrue(backup.is_metered({'Metered':3}));self.assertFalse(backup.is_metered({'Metered':4}));self.assertFalse(backup.is_metered({}))
+        with patch.object(backup,'STATE',self.state),patch.object(backup,'is_metered',return_value=True),patch.object(backup,'snapshot') as snap:
+            backup.run(c)
+        snap.assert_not_called()
+        st=json.loads((self.state/'status.json').read_text());dest=json.loads((self.state/'destinations.json').read_text())
+        self.assertEqual((st['state'],st['reason']),('skipped','metered'))
+        self.assertEqual(dest['nas']['reason'],'metered');self.assertEqual(dest['offsite']['reason'],'metered')
+    def test_single_walk_manifest_feeds_multiple_destinations_and_cleans_up(self):
+        src=self.state/'src';(src/'dir').mkdir(parents=True);(src/'dir/b.txt').write_text('hi');(src/'a.txt').write_text('hello')
+        m=backup.write_manifest(src,{'exclude_prefixes':[],'exclude_directories':[]})
+        self.assertEqual(m.read_bytes(),b'a.txt\x00dir\x00dir/b.txt\x00')
+        seen=[]
+        def cap(t,source,name,manifest=None):
+            seen.append((t['name'],manifest,manifest.read_bytes() if manifest else None))
+            return {'duration_s':1.0,'stats':{'deduplicated_size':0}}
+        with patch.object(backup,'STATE',self.state),patch.object(backup,'reachable',return_value=True),\
+             patch.object(backup,'snapshot',side_effect=[self.home,'']),patch.object(Path,'is_dir',return_value=True),\
+             patch.object(backup,'selected',return_value=['a.txt','dir/b.txt']) as sel,patch.object(backup,'capture',side_effect=cap):
+            backup.run(self.c)
+        self.assertEqual(sel.call_count,1)
+        self.assertEqual([(x[0],x[2]) for x in seen],[('nas',b'a.txt\x00dir/b.txt\x00'),('offsite',b'a.txt\x00dir/b.txt\x00')])
+        self.assertFalse((self.state/'capture-paths.nul').exists())
+    def test_transient_error_classification_and_single_retry(self):
+        self.assertTrue(backup.is_transient_error('Connection closed by remote host'))
+        self.assertTrue(backup.is_transient_error('client_loop: send disconnect: Broken pipe'))
+        self.assertTrue(backup.is_transient_error('ssh: connect to host example port 22: Connection timed out'))
+        self.assertFalse(backup.is_transient_error('Permission denied (publickey).'))
+        self.assertFalse(backup.is_transient_error('Failed to create/acquire the lock'))
+        self.assertFalse(backup.is_transient_error(''))
+        single=dict(self.c,targets=[self.c['targets'][0]])
+        attempts={'n':0}
+        def fail_once_then_ok(t,source,name):
+            attempts['n']+=1
+            if attempts['n']==1:
+                (self.state/'backup.stderr').write_text('Connection closed by remote host')
+                raise RuntimeError('Borg backup returned 2')
+            return {'duration_s':1.0,'stats':{'deduplicated_size':0}}
+        with patch.object(backup,'STATE',self.state),patch.object(backup,'reachable',return_value=True),\
+             patch.object(backup,'snapshot',side_effect=[self.home,'']),patch.object(backup,'capture',side_effect=fail_once_then_ok):
+            backup.run(single,retry_wait_s=0)
+        self.assertEqual(attempts['n'],2)
+        dest=json.loads((self.state/'destinations.json').read_text())
+        self.assertEqual((dest['nas']['state'],dest['nas']['consecutive_failures']),('saved',0))
+        # Persistent transient drop fails after one retry and bumps consecutive_failures each run.
+        def always_drop(t,source,name):
+            (self.state/'backup.stderr').write_text('Broken pipe')
+            raise RuntimeError('Borg backup returned 2')
+        with patch.object(backup,'STATE',self.state),patch.object(backup,'reachable',return_value=True),\
+             patch.object(backup,'snapshot',side_effect=[self.home,'',self.home,'']),patch.object(backup,'capture',side_effect=always_drop):
+            with self.assertRaises(backup.BackupFailure) as e1:backup.run(single,retry_wait_s=0)
+            self.assertTrue(e1.exception.transient);self.assertEqual(e1.exception.consecutive_failures,1)
+            with self.assertRaises(backup.BackupFailure) as e2:backup.run(single,retry_wait_s=0)
+            self.assertTrue(e2.exception.transient);self.assertEqual(e2.exception.consecutive_failures,2)
+    def test_pick_target_explicit_and_fallback(self):
+        with patch.object(backup,'reachable',side_effect=lambda t:t['name']=='offsite'):
+            self.assertEqual(backup.pick_target(self.c)['name'],'offsite')
+            self.assertEqual(backup.pick_target(self.c,'nas')['name'],'nas')
+        with self.assertRaises(ValueError):backup.pick_target(self.c,'unknown')
+        with patch.object(backup,'reachable',return_value=False),self.assertRaises(RuntimeError):
+            backup.pick_target(self.c)
 
 class Watch(unittest.TestCase):
     def setUp(self):
@@ -153,4 +241,30 @@ class Panel(unittest.TestCase):
         self.assertEqual(data['state'],'failure');self.assertTrue(data['canStart'])
         data=view.borg_view({'state':'skipped','reason':'power','profile':'p1'},old,{},c,svc,tmr,now,[(off,{},{})])
         self.assertEqual(data['state'],'power');self.assertIn('at least 30% battery',data['reason'])
+    def test_metered_interrupted_transient_complete_start_and_recovery_summary(self):
+        now=datetime.now(timezone.utc);c={'profile':'p1','due_hour':0,'name':'nas'};off={'name':'offsite','profile':'p2','due_hour':0}
+        svc={'ActiveState':'inactive'};tmr={'ActiveState':'active','UnitFileState':'enabled'}
+        old={'profile':'p1','finished':(now-timedelta(days=3)).isoformat(),'stats':{'deduplicated_size':1}}
+        fresh={'profile':'p1','finished':now.isoformat(),'stats':{'deduplicated_size':0}}
+        # Metered and interrupted are calm amber states and still allow manual Back up now.
+        data=view.borg_view({'state':'skipped','reason':'metered','profile':'p1'},old,{},c,svc,tmr,now,[(off,{},{})],trigger={'ActiveState':'active'})
+        self.assertEqual((data['state'],data['timerState'],data['canStart']),('metered','Active (event + timer)',True))
+        data=view.borg_view({'state':'skipped','reason':'interrupted','profile':'p1'},old,{},c,svc,tmr,now,[(off,{},{})])
+        self.assertEqual((data['state'],data['headline']),('interrupted','Paused for sleep'))
+        # Single transient failure renders calmly rather than critical failure.
+        data=view.borg_view({'state':'failed','transient':True,'consecutive_failures':1,'profile':'p1'},old,{},c,svc,tmr,now)
+        self.assertEqual((data['state'],data['headline']),('interrupted','Temporary connection drop'))
+        # Even when complete, Back up now is enabled via omarchy-backup-now.service.
+        data=view.borg_view({'state':'success','profile':'p1'},fresh,{},c,svc,tmr,now)
+        self.assertEqual(data['state'],'complete');self.assertTrue(data['canStart'])
+        # Manual unit active shows running.
+        data=view.borg_view({'state':'running','reason':'scan','profile':'p1'},fresh,{},c,svc,tmr,now,now_service={'ActiveState':'active'})
+        self.assertEqual((data['state'],data['currentActivity']),('running','Scanning files'))
+        # Per-destination notes and truthful recovery summary.
+        dest_status={'nas':{'state':'failed','reason':'temporary connection drop','time':now.isoformat()},'offsite':{'state':'saved','reason':'saved','time':now.isoformat()}}
+        chk1={'profile':'p1','finished':now.isoformat(),'drill':{'sampled':25,'compared':25}}
+        data=view.borg_view({},old,chk1,c,svc,tmr,now,[(off,{},{})],dest_status=dest_status)
+        self.assertIn('(failed: temporary connection drop)',data['destinations'])
+        self.assertIn('nas verify:',data['recoverySummary']);self.assertIn('25/25 drill files matched',data['recoverySummary'])
+        self.assertIn('offsite verify: not run yet',data['recoverySummary'])
 if __name__=='__main__':unittest.main()
