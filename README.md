@@ -150,8 +150,11 @@ not overwritten; move it away first. Paths are matched literally, so names such
 as `sh:*` restore only themselves. Add `--json` for machine-readable output.
 
 `check` is deliberately separate from backup. `verify` is the scheduled form:
-once every `verify_days` (default 30), on AC power, it runs the full repository
-data check and then a restore drill. The drill extracts 25 random files of up to
+once every `verify_days` (default 30), on AC power and unmetered networks, it
+runs `borg check` (server-side repository + archive consistency, adding
+`--verify-data` when `"verify_data": true` [default] or skipping full-repo
+download when `"verify_data": false`, configurable per destination) and then a
+restore drill. The drill extracts 25 random files of up to
 50 MB from the newest archive and compares them byte-for-byte with live files
 that have not changed since that backup. Any missing or mismatched file fails it.
 

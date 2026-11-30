@@ -584,10 +584,13 @@ def main():
                         for t in c.get('targets',[c]):
                             if not watch.verify_due(t) or not reachable(t):continue
                             try:
-                                emit('running','verify',c,destination=t.get('name','nas'));borg(t,['check','--verify-data','--lock-wait','30',t['repository']],'check'+t.get('label',''))
+                                full_data=t.get('verify_data',True)
+                                check_args=['check',*(['--verify-data'] if full_data else []),'--lock-wait','30',t['repository']]
+                                emit('running','verify',c,destination=t.get('name','nas'));borg(t,check_args,'check'+t.get('label',''))
                                 emit('running','drill',c,destination=t.get('name','nas'));result=watch.drill(t,borg)
-                                write(STATE/t.get('check','last-check.json'),{'finished':now(),'profile':t['profile'],'drill':result})
-                                print('%s: data check passed; restore drill compared %d of %d sampled files with 0 mismatches.'%(t.get('name','nas'),result['compared'],result['sampled']))
+                                write(STATE/t.get('check','last-check.json'),{'finished':now(),'profile':t['profile'],'verify_data':full_data,'drill':result})
+                                kind='data check' if full_data else 'repository check'
+                                print('%s: %s passed; restore drill compared %d of %d sampled files with 0 mismatches.'%(t.get('name','nas'),kind,result['compared'],result['sampled']))
                             except Exception as e:failed.append(t.get('name','nas'));print('%s: %s'%(t.get('name','nas'),e))
                     except SleepInterrupt:
                         guard.disarm();interrupted=True

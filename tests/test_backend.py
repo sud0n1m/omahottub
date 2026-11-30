@@ -290,4 +290,21 @@ class Backend(unittest.TestCase):
    self.assertEqual(cap.call_count,1)
    (Path(d)/'cleanup-needed.json').write_text('{}')
    with self.assertRaisesRegex(RuntimeError,'cleanup requires attention'):backup.run(c,manual=True)
+ def test_verify_honors_verify_data_flag(self):
+  for verify_data in (False,True):
+   with tempfile.TemporaryDirectory() as d,self.subTest(verify_data=verify_data):
+    state=Path(d);seen=[]
+    c={'profile':'p','repository':'ssh://u@h/r','borg':'/fixture/borg','check':'last-check.json','label':'','name':'nas',
+       'verify_require_ac':False,'skip_metered':False,'verify_data':verify_data,
+       'targets':[{'profile':'p','repository':'ssh://u@h/r','check':'last-check.json','label':'','name':'nas','verify_data':verify_data}]}
+    def fake_borg(cfg,args,label,cwd=None,output=True):seen.append(args);return ''
+    with patch.object(backup,'STATE',state),patch.object(backup,'config',return_value=c),\
+         patch.object(backup.watch,'verify_due',return_value=True),patch.object(backup,'reachable',return_value=True),\
+         patch.object(backup,'check_version'),patch.object(backup,'borg',side_effect=fake_borg),\
+         patch.object(backup.watch,'drill',return_value={'sampled':25,'compared':25,'mismatches':0,'missing':0}),\
+         patch.object(sys,'argv',['omahottub','verify']):
+     backup.main()
+    self.assertEqual('--verify-data' in seen[0],verify_data)
+    recorded=json.loads((state/'last-check.json').read_text())
+    self.assertEqual(recorded['verify_data'],verify_data)
 if __name__=='__main__':unittest.main()

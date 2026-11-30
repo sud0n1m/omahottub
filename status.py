@@ -293,6 +293,7 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=(), dest_st
             overdue_others.append(t['name'])
     passed = primary_passed and not overdue_others
     drill = checked.get('drill') if isinstance(checked.get('drill'), dict) else {}
+    full_verified = checked.get('verify_data', True) is not False
     current = current if isinstance(current, dict) and current.get('profile') == c['profile'] else {}
     service_loaded = bool(service or now_service)
     service = service or {}; timer = timer or {}; now_service = now_service or {}
@@ -361,7 +362,8 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=(), dest_st
         dueLabel='Backup due since' if is_due else 'Next backup due',
         dueValue=stamp((slot if is_due else slot+timedelta(days=1)).isoformat(),now),
         nextCheck=stamp(next_dt.isoformat(),now) if next_dt else 'Unavailable',
-        checksPassed=passed,verificationSummary=('✓ Data check and restore drill passed' if drill else '✓ Repository data check passed') if passed
+        checksPassed=passed,verificationSummary=(('✓ Data check and restore drill passed' if full_verified else '✓ Repository check and restore drill passed') if drill
+                                               else ('✓ Repository data check passed' if full_verified else '✓ Repository check passed')) if passed
             else (f"Monthly data check overdue ({', '.join(overdue_others)})" if (primary_passed and overdue_others)
                   else ('Monthly data check overdue' if checked_at else 'Monthly data check not run yet')),
         verificationTime=stamp(checked.get('finished'),now) if passed else 'Runs monthly after a backup, on AC power',

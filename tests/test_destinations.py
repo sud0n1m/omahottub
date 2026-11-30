@@ -40,8 +40,17 @@ class Config(unittest.TestCase):
         self.assertEqual(travel['network_wait_seconds'],45)
         self.assertFalse(travel['verify_require_ac'])
     def test_bad_travel_options_refused(self):
-        for bad in [{'min_battery_percent':30},{'require_ac':False,'min_battery_percent':0},{'require_ac':False,'min_battery_percent':101},{'require_ac':False,'min_battery_percent':True},{'verify_require_ac':'yes'},{'skip_metered':'yes'},{'skip_metered':1},{'parallel_destinations':'yes'},{'parallel_destinations':1},{'network_wait_seconds':-1},{'network_wait_seconds':121},{'local_subnets':'10.0.0.0/23'},{'local_subnets':['not-a-cidr']},{'local_subnets':['']}]:
+        for bad in [{'min_battery_percent':30},{'require_ac':False,'min_battery_percent':0},{'require_ac':False,'min_battery_percent':101},{'require_ac':False,'min_battery_percent':True},{'verify_require_ac':'yes'},{'verify_data':'yes'},{'verify_data':1},{'skip_metered':'yes'},{'skip_metered':1},{'parallel_destinations':'yes'},{'parallel_destinations':1},{'network_wait_seconds':-1},{'network_wait_seconds':121},{'local_subnets':'10.0.0.0/23'},{'local_subnets':['not-a-cidr']},{'local_subnets':['']}]:
             with self.subTest(bad),tempfile.TemporaryDirectory() as d,self.assertRaises(ValueError):write_config(d,**bad)
+    def test_verify_data_inheritance_override_and_validation(self):
+        good_off=dict(name='offsite',repository='ssh://x@off.example/./repo',ssh_key='/k/off',known_hosts='/k/offhosts')
+        with tempfile.TemporaryDirectory() as d:
+            plain=write_config(d,destinations=[good_off])
+            fast=write_config(d,verify_data=False,destinations=[dict(good_off,verify_data=True)])
+            with self.assertRaises(ValueError):write_config(d,destinations=[dict(good_off,verify_data='no')])
+        self.assertTrue(plain['targets'][0]['verify_data']);self.assertTrue(plain['targets'][1]['verify_data'])
+        self.assertFalse(fast['targets'][0]['verify_data']);self.assertTrue(fast['targets'][1]['verify_data'])
+        self.assertEqual(plain['profile'],fast['profile'])
     def test_skip_metered_and_parallel_defaults_and_profile_unchanged(self):
         with tempfile.TemporaryDirectory() as d:
             plain=write_config(d);metered=write_config(d,skip_metered=False,parallel_destinations=False)
@@ -348,4 +357,7 @@ class Panel(unittest.TestCase):
         chk2={'profile':'p2','finished':(now-timedelta(days=10)).isoformat(),'drill':{'sampled':25,'compared':25}}
         data=view.borg_view({},saved1,chk1,c,svc,tmr,now,[(off,saved2,chk2)])
         self.assertTrue(data['checksPassed'])
+        chk_repo_only={'profile':'p1','finished':now.isoformat(),'verify_data':False,'drill':{'sampled':25,'compared':25}}
+        data=view.borg_view({},saved1,chk_repo_only,c,svc,tmr,now)
+        self.assertEqual(data['verificationSummary'],'✓ Repository check and restore drill passed')
 if __name__=='__main__':unittest.main()

@@ -7,6 +7,10 @@
     `CACHEDIR.TAG` directory skipping; compress archives with `auto,zstd,3`.
   - Run multiple reachable destinations in parallel (`parallel_destinations`,
     default `true`) with thread-safe receipts and concurrent Borg sleep abort.
+  - Add per-destination `verify_data` boolean option (default `true`; setting
+    `false` keeps full server-side repository/archive consistency checks + the
+    25-file SHA-256 restore drill in `verify` without downloading the whole repo,
+    while explicit `omahottub check` still forces `--verify-data`).
   - Fix D-Bus `PropertiesChanged` rules in `trigger.py` to match
     `org.freedesktop.DBus.Properties` (`Connectivity`, `Metered`, `OnBattery`),
     and adjust fallback `omarchy-backup.timer` cadence to `*:00/30`.

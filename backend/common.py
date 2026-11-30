@@ -31,6 +31,8 @@ def config(path=CONFIG):
     if type(c.get('due_hour',18)) is not int or not 0<=c.get('due_hour',18)<=23:raise ValueError('due_hour must be 0..23')
     if type(c.get('require_ac',True)) is not bool:raise ValueError('require_ac must be boolean')
     if type(c.get('verify_require_ac',True)) is not bool:raise ValueError('verify_require_ac must be boolean')
+    if type(c.get('verify_data',True)) is not bool:raise ValueError('verify_data must be boolean')
+    c['verify_data']=c.get('verify_data',True)
     if type(c.get('skip_metered',True)) is not bool:raise ValueError('skip_metered must be boolean')
     c['skip_metered']=c.get('skip_metered',True)
     if type(c.get('parallel_destinations',True)) is not bool:raise ValueError('parallel_destinations must be boolean')
@@ -75,6 +77,8 @@ def targets(c):
             t[key]=d.get(key,default)
             if type(t[key]) is not int or not low<=t[key]<=high:raise ValueError(d['name']+': '+key+' must be an integer from %d to %d'%(low,high))
         t['local_subnets']=subnets(d.get('local_subnets',[]),d['name']+': ')
+        t['verify_data']=d.get('verify_data',c['verify_data'])
+        if type(t['verify_data']) is not bool:raise ValueError(d['name']+': verify_data must be boolean')
         t['profile']=profile(c,repo);t.pop('destinations',None);out.append(t)
     return out
 
