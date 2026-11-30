@@ -1,7 +1,7 @@
 """Restore browser: archive list, per-archive local index and non-overwriting partial restore.
 The index holds file names only; it is private state and is rebuilt from Borg, never from the live home.
 """
-import json,os,re,shutil,sqlite3,stat
+import contextlib,json,os,re,shutil,sqlite3,stat
 from pathlib import Path
 from common import STATE,write
 ARCHIVE=re.compile(r'home-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}')
@@ -36,7 +36,7 @@ def build_index(c,borg,name,lines=None):
     if lines is None:
         listing=borg(c,['list','--json-lines','--lock-wait','30',c['repository']+'::'+name],'index'+c.get('label',''),output=False);lines=listing.open('rb')
     try:
-        with sqlite3.connect(tmp) as db:
+        with contextlib.closing(sqlite3.connect(tmp)) as db,db:
             db.execute('CREATE TABLE entries(parent TEXT NOT NULL,name TEXT NOT NULL,type TEXT NOT NULL,size INTEGER,mtime TEXT,PRIMARY KEY(parent,name)) WITHOUT ROWID')
             db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)')
             count=0;batch=[]
@@ -58,14 +58,14 @@ def build_index(c,borg,name,lines=None):
 def indexed(name):
     target=index_path(name)
     try:
-        with sqlite3.connect('file:'+str(target)+'?mode=ro',uri=True) as db:
+        with contextlib.closing(sqlite3.connect('file:'+str(target)+'?mode=ro',uri=True)) as db:
             return target if db.execute("SELECT value FROM meta WHERE key='version'").fetchone()==(INDEX_VERSION,) else None
     except sqlite3.Error:return None
 
 def listing(name,path):
     path=clean_path(path);target=indexed(name)
     if not target:raise RuntimeError('Archive is not indexed yet')
-    with sqlite3.connect('file:'+str(target)+'?mode=ro',uri=True) as db:
+    with contextlib.closing(sqlite3.connect('file:'+str(target)+'?mode=ro',uri=True)) as db:
         if path:
             parent,_,leaf=path.rpartition('/');row=db.execute('SELECT type FROM entries WHERE parent=? AND name=?',(parent,leaf)).fetchone()
             if not row or row[0]!='d':raise ValueError('Folder not found in this backup')
@@ -81,7 +81,7 @@ def entry(name,path):
     target=indexed(name)
     if not target:raise RuntimeError('Archive is not indexed yet')
     parent,_,leaf=path.rpartition('/')
-    with sqlite3.connect('file:'+str(target)+'?mode=ro',uri=True) as db:
+    with contextlib.closing(sqlite3.connect('file:'+str(target)+'?mode=ro',uri=True)) as db:
         row=db.execute('SELECT type,size FROM entries WHERE parent=? AND name=?',(parent,leaf)).fetchone()
         if not row:raise ValueError('Path not found in this backup')
         return (row[0],subtree(db,path)[1]) if row[0]=='d' else (row[0],row[1] or 0)

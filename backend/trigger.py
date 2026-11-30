@@ -9,9 +9,20 @@ import backup
 MATCH_RULES=[
     "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
     "type='signal',interface='org.freedesktop.NetworkManager',member='StateChanged'",
-    "type='signal',interface='org.freedesktop.NetworkManager',member='PropertiesChanged'",
-    "type='signal',interface='org.freedesktop.UPower',member='PropertiesChanged'",
+    "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/NetworkManager'",
+    "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/UPower'",
 ]
+
+def _props_source(header,body_lines):
+    if 'path=/org/freedesktop/NetworkManager' in header or 'interface=org.freedesktop.NetworkManager' in header:
+        return 'nm'
+    if 'path=/org/freedesktop/UPower' in header or 'interface=org.freedesktop.UPower' in header:
+        return 'upower'
+    for line in body_lines[:4]:
+        s=line.strip()
+        if s=='string "org.freedesktop.NetworkManager"':return 'nm'
+        if s=='string "org.freedesktop.UPower"':return 'upower'
+    return None
 
 def parse_signal_event(header,body_lines):
     if 'member=PrepareForSleep' in header:
@@ -20,22 +31,21 @@ def parse_signal_event(header,body_lines):
     if 'interface=org.freedesktop.NetworkManager' in header and 'member=StateChanged' in header:
         if any(re.search(r'\buint32\s+(?:60|70)\b',line) for line in body_lines):return 'network'
         return None
-    if 'interface=org.freedesktop.NetworkManager' in header and 'member=PropertiesChanged' in header:
+    if 'member=PropertiesChanged' in header:
+        src=_props_source(header,body_lines)
+        if not src:return None
         prop=None
         for line in body_lines:
             s=line.strip()
-            if 'string "Connectivity"' in s:prop='Connectivity'
-            elif 'string "Metered"' in s:prop='Metered'
-            elif s.startswith('string "') or s.startswith('dict entry(') or s==')':prop=None
+            if src=='nm':
+                if 'string "Connectivity"' in s:prop='Connectivity';continue
+                if 'string "Metered"' in s:prop='Metered';continue
+            elif src=='upower':
+                if 'string "OnBattery"' in s:prop='OnBattery';continue
+            if s.startswith(('string "','dict entry(','array [',']',')')):
+                prop=None
             elif prop=='Connectivity' and re.search(r'\buint32\s+4\b',s):return 'network'
             elif prop=='Metered' and re.search(r'\buint32\s+(?:2|4)\b',s):return 'unmetered'
-        return None
-    if 'interface=org.freedesktop.UPower' in header and 'member=PropertiesChanged' in header:
-        prop=None
-        for line in body_lines:
-            s=line.strip()
-            if 'string "OnBattery"' in s:prop='OnBattery'
-            elif s.startswith('string "') or s.startswith('dict entry(') or s==')':prop=None
             elif prop=='OnBattery' and 'boolean false' in s:return 'power'
         return None
     return None

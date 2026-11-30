@@ -58,8 +58,8 @@ full download are not required for every backup. The snapshot path stays stable.
 
 By default home files, Git data, SQLite databases and their journals, and browser
 application storage are included. `.cache`, backup state, trash, npm cache/logs,
-common build/dependency caches and crash reports are excluded; the exact lists
-are in `backend/common.py`. Config can add exclusions. Symlinks are preserved
+common build/dependency caches, crash reports, and directories marked with a
+valid `CACHEDIR.TAG` are excluded; the exact lists are in `backend/common.py`. Config can add exclusions. Symlinks are preserved
 without following their targets. Special files are omitted. Unexpected nested
 subvolumes/mounts fail the backup rather than silently claiming coverage.
 
@@ -96,8 +96,10 @@ Add others, for example an off-site Borg host, under `destinations`:
 ]
 ```
 
-Each run takes one snapshot and walks the file tree once when backing up to
-more than one destination (`capture-paths.nul` via `--paths-from-stdin`). A
+Each run takes one snapshot, walks the file tree once when backing up to
+more than one destination (`capture-paths.nul` via `--paths-from-stdin`), and
+runs reachable destinations in parallel by default (`"parallel_destinations": true`)
+with `auto,zstd,3` compression. A
 destination that cannot be reached, for example the home NAS while travelling,
 is skipped instead of failing. Set `local_subnets` (CIDR list, such as
 `["10.0.0.0/23"]`) on a LAN-only destination so away networks with overlapping
@@ -110,7 +112,7 @@ On laptops that travel, set `"require_ac": false` with `"min_battery_percent": 3
 to allow daily backups on battery while keeping `verify` AC-gated by default
 (`"verify_require_ac": true`). Automatic runs skip metered connections and
 hotspots by default (`"skip_metered": true`; mark phone hotspots metered in
-NetworkManager if needed). The timer runs every 15 minutes (`*:00/15`), and the
+NetworkManager if needed). The fallback timer runs every 30 minutes (`*:00/30`), and the
 optional `omarchy-backup-trigger.service` daemon triggers immediately on wake,
 unmetered connectivity, or AC plug without polling offline networks. Active
 runs hold both an idle blocker and a sleep delay inhibitor (`systemd-inhibit`),

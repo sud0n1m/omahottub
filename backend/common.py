@@ -1,10 +1,11 @@
 """Configuration and scope shared by the unprivileged alpha runner."""
-import hashlib,ipaddress,json,os,re,shutil,stat
+import hashlib,ipaddress,json,os,re,shutil,threading
 from pathlib import Path
 CONFIG=Path.home()/'.config/omarchy-backup/config.json'
 STATE=Path.home()/'.local/state/omarchy-backup'
 PREFIXES=['.cache','.local/state/omarchy-backup','.local/state/xps-nas-backup','.local/share/Trash','.npm/_cacache','.npm/_logs']
 DIRECTORIES=['node_modules','.venv','__pycache__','.pytest_cache','.mypy_cache','.ruff_cache','Cache','Code Cache','GPUCache','ShaderCache','GrShaderCache','Crashpad','Crash Reports']
+CACHEDIR_TAG_SIGNATURE=b'Signature: 8a477f597d28d172789f06886806bc55'
 
 def read(path,default=None):
     try:
@@ -14,7 +15,8 @@ def read(path,default=None):
 
 def write(path,value):
     path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(value,indent=2)+'\n');tmp.chmod(0o600);os.replace(tmp,path)
+    tmp=path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    tmp.write_text(json.dumps(value,indent=2)+'\n');tmp.chmod(0o600);os.replace(tmp,path)
 
 def subnets(value,prefix=''):
     if not isinstance(value,list) or any(not isinstance(x,str) or not x for x in value):raise ValueError(prefix+'local_subnets must be a list of CIDR subnets')
@@ -31,6 +33,8 @@ def config(path=CONFIG):
     if type(c.get('verify_require_ac',True)) is not bool:raise ValueError('verify_require_ac must be boolean')
     if type(c.get('skip_metered',True)) is not bool:raise ValueError('skip_metered must be boolean')
     c['skip_metered']=c.get('skip_metered',True)
+    if type(c.get('parallel_destinations',True)) is not bool:raise ValueError('parallel_destinations must be boolean')
+    c['parallel_destinations']=c.get('parallel_destinations',True)
     for key,low,high in [('stale_hours',12,24*14),('verify_days',1,365),('min_battery_percent',1,100),('network_wait_seconds',0,120)]:
         if key in c and (type(c[key]) is not int or not low<=c[key]<=high):raise ValueError(key+' must be an integer from %d to %d'%(low,high))
     if 'min_battery_percent' in c and c.get('require_ac',True):raise ValueError('Set require_ac to false when using min_battery_percent')
@@ -74,17 +78,29 @@ def targets(c):
         t['profile']=profile(c,repo);t.pop('destinations',None);out.append(t)
     return out
 
+def _is_cachedir_tag(path):
+    try:
+        with open(path,'rb') as f:
+            return f.read(len(CACHEDIR_TAG_SIGNATURE))==CACHEDIR_TAG_SIGNATURE
+    except OSError:return False
+
 def selected(root,c):
     root=Path(root);device=root.stat().st_dev
-    def walk(path):
-        rel=path.relative_to(root).as_posix();s=path.lstat()
-        if any(rel==p or rel.startswith(p+'/') for p in c['exclude_prefixes']):return
-        if stat.S_ISDIR(s.st_mode):
-            if path.name in c['exclude_directories']:return
-            # Parent snapshots leave empty subvolume placeholders (inode 2).
-            if s.st_dev!=device or s.st_ino in (2,256):raise RuntimeError('Nested subvolume or mount needs explicit coverage: '+rel)
-            yield rel
-            for child in sorted(path.iterdir()):yield from walk(child)
-        elif stat.S_ISLNK(s.st_mode):yield rel
-        elif stat.S_ISREG(s.st_mode):yield rel
-    for path in sorted(root.iterdir()):yield from walk(path)
+    ex_pref={p.strip('/') for p in c['exclude_prefixes']}
+    ex_dirs=set(c['exclude_directories'])
+    def walk(dir_path,rel_prefix):
+        with os.scandir(dir_path) as it:
+            entries=sorted(it,key=lambda e:e.name)
+        if rel_prefix and any(e.name=='CACHEDIR.TAG' and e.is_file(follow_symlinks=False) and _is_cachedir_tag(e.path) for e in entries):return
+        if rel_prefix:yield rel_prefix
+        for e in entries:
+            rel=f'{rel_prefix}/{e.name}' if rel_prefix else e.name
+            if rel in ex_pref:continue
+            if e.is_dir(follow_symlinks=False):
+                if e.name in ex_dirs:continue
+                s=Path(e.path).lstat()
+                # Parent snapshots leave empty subvolume placeholders (inode 2).
+                if s.st_dev!=device or s.st_ino in (2,256):raise RuntimeError('Nested subvolume or mount needs explicit coverage: '+rel)
+                yield from walk(e.path,rel)
+            elif e.is_symlink() or e.is_file(follow_symlinks=False):yield rel
+    yield from walk(str(root),'')

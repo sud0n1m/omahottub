@@ -1,7 +1,7 @@
 """Alerts for stopped or failing backups, and the monthly data check with a restore drill.
 watch() only reads local state; verify() is the one place that reads the whole repository.
 """
-import hashlib,os,shutil,sqlite3,stat,subprocess
+import contextlib,hashlib,os,shutil,sqlite3,stat,subprocess
 from datetime import datetime,timedelta
 from pathlib import Path
 from common import STATE,read,write
@@ -73,7 +73,7 @@ def drill(c,borg,home=None):
     home=Path(home or Path.home());latest=browse.archives(c,borg)[0];name=latest['name']
     taken=datetime.fromisoformat(latest['time']).timestamp()
     if not browse.indexed(name):browse.build_index(c,borg,name)
-    with sqlite3.connect('file:'+str(browse.index_path(name))+'?mode=ro',uri=True) as db:
+    with contextlib.closing(sqlite3.connect('file:'+str(browse.index_path(name))+'?mode=ro',uri=True)) as db:
         rows=db.execute("SELECT parent,name FROM entries WHERE type='-' AND size<=? ORDER BY random() LIMIT ?",(DRILL_MAX_BYTES,DRILL_FILES)).fetchall()
     paths=[(p+'/'+n) if p else n for p,n in rows]
     target=STATE/'drill';shutil.rmtree(target,ignore_errors=True);target.mkdir(mode=0o700)

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Improve walk speed, parallel throughput, D-Bus accuracy, and lock resiliency:
+  - Speed up `common.selected()` with `os.scandir()`, directory-only `lstat`, and
+    `CACHEDIR.TAG` directory skipping; compress archives with `auto,zstd,3`.
+  - Run multiple reachable destinations in parallel (`parallel_destinations`,
+    default `true`) with thread-safe receipts and concurrent Borg sleep abort.
+  - Fix D-Bus `PropertiesChanged` rules in `trigger.py` to match
+    `org.freedesktop.DBus.Properties` (`Connectivity`, `Metered`, `OnBattery`),
+    and adjust fallback `omarchy-backup.timer` cadence to `*:00/30`.
+  - Skip scheduled `run` calmly when `runner.lock` is held (avoiding false
+    `OnFailure` alerts during monthly `verify`), pause `verify` on metered
+    networks, preserve active `failed` status across `covered` ticks, flag
+    overdue secondary destination checks in `status.py` (with batched
+    `systemctl show`), and close SQLite connections cleanly.
+
 - Optimize travel, sleep, scheduling, restore fallback, and multi-destination
   execution:
   - Catch `PrepareForSleep(true)` via a `systemd-inhibit --what=sleep --mode=delay`

@@ -85,34 +85,54 @@ def environment(c):
 def emit(state,reason,c,**extra):
     write(STATE/'status.json',dict(state=state,reason=reason,time=now(),profile=c['profile'],**extra))
 
+_DEST_LOCK=threading.Lock()
+_ACTIVE_BORG_LOCK=threading.Lock()
+_ACTIVE_BORG=set()
+_SLEEP_ABORTING=threading.Event()
+
+def _stop_borg_proc(result,grace):
+    if result.poll() is not None:return
+    # Signal only the Borg PID first so SSH stays up to flush a checkpoint and release remote locks.
+    first_wait=min(2,grace)
+    try:result.send_signal(signal.SIGINT)
+    except ProcessLookupError:pass
+    try:result.wait(timeout=first_wait)
+    except subprocess.TimeoutExpired:
+        try:result.terminate()
+        except ProcessLookupError:pass
+        try:result.wait(timeout=max(3,grace-first_wait))
+        except subprocess.TimeoutExpired:
+            try:os.killpg(result.pid,signal.SIGTERM)
+            except ProcessLookupError:pass
+            try:result.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:os.killpg(result.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
+                result.wait(timeout=5)
+
+def _stop_active_borg(grace):
+    with _ACTIVE_BORG_LOCK:procs=[p for p in _ACTIVE_BORG if p.poll() is None]
+    if not procs:return
+    if len(procs)==1:_stop_borg_proc(procs[0],grace);return
+    threads=[threading.Thread(target=_stop_borg_proc,args=(p,grace),daemon=True) for p in procs]
+    for th in threads:th.start()
+    for th in threads:th.join(timeout=grace+9)
+
 def borg(c,args,label,cwd=None,output=True,stdin_path=None,sleep_grace_s=9,stop_grace_s=15):
     env=environment(c)
     with (STATE/(label+'.stdout')).open('wb') as out,(STATE/(label+'.stderr')).open('wb') as err:
         with (stdin_path.open('rb') if stdin_path is not None else contextlib.nullcontext()) as inp:
             result=subprocess.Popen([c['borg'],*args],cwd=cwd,env=env,stdin=inp,stdout=out,stderr=err,start_new_session=True)
-            try:result.wait(timeout=14400)
-            except BaseException as exc:
-                if result.poll() is None:
-                    # Signal only the Borg PID first so SSH stays up to flush a checkpoint and release remote locks.
-                    grace=sleep_grace_s if isinstance(exc,SleepInterrupt) else stop_grace_s
-                    first_wait=min(2,grace)
-                    try:result.send_signal(signal.SIGINT)
-                    except ProcessLookupError:pass
-                    try:result.wait(timeout=first_wait)
-                    except subprocess.TimeoutExpired:
-                        try:result.terminate()
-                        except ProcessLookupError:pass
-                        try:result.wait(timeout=max(3,grace-first_wait))
-                        except subprocess.TimeoutExpired:
-                            try:os.killpg(result.pid,signal.SIGTERM)
-                            except ProcessLookupError:pass
-                            try:result.wait(timeout=3)
-                            except subprocess.TimeoutExpired:
-                                try:os.killpg(result.pid,signal.SIGKILL)
-                                except ProcessLookupError:pass
-                                result.wait(timeout=5)
-                raise
+            with _ACTIVE_BORG_LOCK:_ACTIVE_BORG.add(result)
+            try:
+                try:result.wait(timeout=14400)
+                except BaseException as exc:
+                    _stop_borg_proc(result,sleep_grace_s if isinstance(exc,SleepInterrupt) else stop_grace_s)
+                    raise
+            finally:
+                with _ACTIVE_BORG_LOCK:_ACTIVE_BORG.discard(result)
     if result.returncode:
+        if _SLEEP_ABORTING.is_set():raise SleepInterrupt('System preparing for sleep')
         failure_log=STATE/('last-failure-'+label+'.stderr')
         try:
             text=(STATE/(label+'.stderr')).read_text(errors='replace')
@@ -227,14 +247,15 @@ def is_transient_error(text):
     return any(m in low for m in TRANSIENT_ERROR_MARKERS)
 
 def record_dest(name,state,reason,transient=False,reset_failures=False,increment_failures=False):
-    data=read(STATE/'destinations.json',{})
-    if not isinstance(data,dict):data={}
-    prev=data.get(name) if isinstance(data.get(name),dict) else {}
-    try:prev_streak=int(prev.get('consecutive_failures',0))
-    except (TypeError,ValueError):prev_streak=0
-    streak=0 if reset_failures else (prev_streak+1 if increment_failures else prev_streak)
-    entry={'state':state,'time':now(),'reason':reason,'transient':bool(transient),'consecutive_failures':streak}
-    data[name]=entry;write(STATE/'destinations.json',data);return entry
+    with _DEST_LOCK:
+        data=read(STATE/'destinations.json',{})
+        if not isinstance(data,dict):data={}
+        prev=data.get(name) if isinstance(data.get(name),dict) else {}
+        try:prev_streak=int(prev.get('consecutive_failures',0))
+        except (TypeError,ValueError):prev_streak=0
+        streak=0 if reset_failures else (prev_streak+1 if increment_failures else prev_streak)
+        entry={'state':state,'time':now(),'reason':reason,'transient':bool(transient),'consecutive_failures':streak}
+        data[name]=entry;write(STATE/'destinations.json',data);return entry
 
 def wait_reachable(targets,wait_s=0,poll_s=3,settle_s=5):
     ready=[t for t in targets if reachable(t)]
@@ -365,11 +386,44 @@ def _save_dest(t,dest,name,receipt):
     else:
         print(f"Saved {dest}: {name}",flush=True)
 
+def _backup_one(t,source,name,manifest,retry_wait_s,cancel_event):
+    dest=t.get('name','nas')
+    try:
+        receipt=capture(t,source,name,manifest=manifest) if manifest is not None else capture(t,source,name)
+        _save_dest(t,dest,name,receipt)
+        return ('saved',dest,None)
+    except Exception as e:
+        if _SLEEP_ABORTING.is_set() or cancel_event.is_set():
+            return ('interrupted',dest,None)
+        transient=is_transient_error(_stderr_for(t,e))
+        if transient and retry_wait_s>=0:
+            print(f"Transient error on {dest}; retrying once in {retry_wait_s}s...",flush=True)
+            if retry_wait_s>0 and cancel_event.wait(retry_wait_s):
+                return ('interrupted',dest,None)
+            if reachable(t):
+                try:
+                    receipt=capture(t,source,name,manifest=manifest) if manifest is not None else capture(t,source,name)
+                    _save_dest(t,dest,name,receipt)
+                    return ('saved',dest,None)
+                except Exception as e2:
+                    if _SLEEP_ABORTING.is_set() or cancel_event.is_set():
+                        return ('interrupted',dest,None)
+                    e=e2;transient=is_transient_error(_stderr_for(t,e))
+            else:
+                print(f"Transient error on {dest}; destination no longer reachable",flush=True)
+        entry=record_dest(dest,'failed','temporary connection drop' if transient else 'failed',transient=transient,increment_failures=True)
+        print(f"Failed {dest}: {e}",flush=True)
+        return ('failed',dest,entry)
+
 def run(c,before_snapshot=None,manual=False,retry_wait_s=15):
     if (STATE/'cleanup-needed.json').exists():raise RuntimeError('Snapshot cleanup requires attention; clean up and run doctor')
     if manual:pending=list(c.get('targets',[c]))
     else:pending=[t for t in c.get('targets',[c]) if due(read(STATE/t.get('receipt','last-success.json'),{}),t)]
-    if not pending:emit('skipped','covered',c);print('Skipped: already covered',flush=True);return
+    if not pending:
+        prev=read(STATE/'status.json',{})
+        if not (isinstance(prev,dict) and prev.get('state')=='failed' and prev.get('profile')==c['profile']):
+            emit('skipped','covered',c)
+        print('Skipped: already covered',flush=True);return
     if not manual and not power_ok(c):
         emit('skipped','power',c)
         if c.get('require_ac',True):print('Skipped: waiting for power (AC required)',flush=True)
@@ -394,6 +448,7 @@ def run(c,before_snapshot=None,manual=False,retry_wait_s=15):
             print('Skipped destination '+dest+': unreachable',flush=True)
     if before_snapshot:before_snapshot()
     made=False;manifest=None;failed=[];failed_info=[];interrupted=False;current_idx=0
+    cancel_event=threading.Event();_SLEEP_ABORTING.clear()
     with sleep_guard('Backup in progress') as guard:
         try:
             emit('running','snapshot',c)
@@ -406,34 +461,49 @@ def run(c,before_snapshot=None,manual=False,retry_wait_s=15):
                 manifest=write_manifest(source,c)
             # One frozen snapshot feeds every destination, so their archives match.
             name='home-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8]
-            for idx,t in enumerate(ready):
-                current_idx=idx;dest=t.get('name','nas')
-                emit('running','backup',c,destination=dest)
+            if len(ready)>1 and c.get('parallel_destinations',False):
+                emit('running','backup',c,destination=', '.join(t.get('name','nas') for t in ready))
+                results={};workers=[]
+                def worker(t):
+                    dest=t.get('name','nas')
+                    try:results[dest]=_backup_one(t,source,name,manifest,retry_wait_s,cancel_event)
+                    except SleepInterrupt:results[dest]=('interrupted',dest,None)
+                    except BaseException as exc:
+                        entry=record_dest(dest,'failed','failed',increment_failures=True)
+                        results[dest]=('failed',dest,entry)
+                        print(f"Failed {dest}: {exc}",flush=True)
                 try:
-                    receipt=capture(t,source,name,manifest=manifest) if manifest is not None else capture(t,source,name)
-                    _save_dest(t,dest,name,receipt)
-                except Exception as e:
-                    transient=is_transient_error(_stderr_for(t,e))
-                    if transient and retry_wait_s>=0:
-                        print(f"Transient error on {dest}; retrying once in {retry_wait_s}s...",flush=True)
-                        if retry_wait_s>0:time.sleep(retry_wait_s)
-                        if reachable(t):
-                            try:
-                                receipt=capture(t,source,name,manifest=manifest) if manifest is not None else capture(t,source,name)
-                                _save_dest(t,dest,name,receipt)
-                                continue
-                            except Exception as e2:
-                                e=e2;transient=is_transient_error(_stderr_for(t,e))
-                        else:
-                            print(f"Transient error on {dest}; destination no longer reachable",flush=True)
-                    entry=record_dest(dest,'failed','temporary connection drop' if transient else 'failed',transient=transient,increment_failures=True)
-                    failed.append(dest);failed_info.append(entry)
-                    print(f"Failed {dest}: {e}",flush=True)
+                    for t in ready:
+                        th=threading.Thread(target=worker,args=(t,),daemon=True);workers.append(th);th.start()
+                    while any(th.is_alive() for th in workers):time.sleep(0.1)
+                except SleepInterrupt:
+                    guard.disarm();_SLEEP_ABORTING.set();cancel_event.set()
+                    _stop_active_borg(9)
+                    for th in workers:th.join(timeout=5)
+                    for t in ready:
+                        dest=t.get('name','nas')
+                        if dest not in results or results[dest][0]=='interrupted':
+                            record_dest(dest,'interrupted','sleep')
+                    raise
+                except BaseException:
+                    cancel_event.set();_stop_active_borg(15)
+                    for th in workers:th.join(timeout=5)
+                    raise
+                for t in ready:
+                    st,dest,entry=results[t.get('name','nas')]
+                    if st=='failed':failed.append(dest);failed_info.append(entry)
+            else:
+                for idx,t in enumerate(ready):
+                    current_idx=idx;dest=t.get('name','nas')
+                    emit('running','backup',c,destination=dest)
+                    st,_,entry=_backup_one(t,source,name,manifest,retry_wait_s,cancel_event)
+                    if st=='failed':failed.append(dest);failed_info.append(entry)
         except SleepInterrupt:
             guard.disarm();interrupted=True
-            for t in ready[current_idx:]:record_dest(t.get('name','nas'),'interrupted','sleep')
+            if not (len(ready)>1 and c.get('parallel_destinations',False)):
+                for t in ready[current_idx:]:record_dest(t.get('name','nas'),'interrupted','sleep')
         finally:
-            guard.disarm()
+            guard.disarm();_SLEEP_ABORTING.clear()
             if manifest is not None:manifest.unlink(missing_ok=True)
             if made:
                 try:snapshot('delete')
@@ -450,10 +520,11 @@ def run(c,before_snapshot=None,manual=False,retry_wait_s=15):
 
 def capture(c,source,name,manifest=None):
     if manifest is not None:
-        output=borg(c,['create','--json','--compression','zstd,3','--lock-wait','30','--checkpoint-interval','300','--paths-from-stdin','--paths-delimiter','\\0',c['repository']+'::'+name],'backup'+c.get('label',''),source,stdin_path=manifest)
+        output=borg(c,['create','--json','--compression','auto,zstd,3','--lock-wait','30','--checkpoint-interval','300','--paths-from-stdin','--paths-delimiter','\\0',c['repository']+'::'+name],'backup'+c.get('label',''),source,stdin_path=manifest)
     else:
-        write(STATE/'capture-config.json',c)
-        output=borg(c,['create','--json','--compression','zstd,3','--lock-wait','30','--checkpoint-interval','300','--paths-from-command','--paths-delimiter','\\0',c['repository']+'::'+name,'--','/usr/bin/python3','-I',str(Path(__file__).with_name('paths.py')),str(STATE/'capture-config.json')],'backup'+c.get('label',''),source)
+        cfg_path=STATE/('capture-config'+c.get('label','')+'.json')
+        write(cfg_path,c)
+        output=borg(c,['create','--json','--compression','auto,zstd,3','--lock-wait','30','--checkpoint-interval','300','--paths-from-command','--paths-delimiter','\\0',c['repository']+'::'+name,'--','/usr/bin/python3','-I',str(Path(__file__).with_name('paths.py')),str(cfg_path)],'backup'+c.get('label',''),source)
     archive=json.loads(output)['archive']
     receipt={'archive':name,'finished':now(),'profile':c['profile'],'destination':c.get('name','nas'),'duration_s':archive['duration'],'stats':archive['stats']}
     # Saved evidence survives a later snapshot cleanup or verification failure.
@@ -483,11 +554,13 @@ def main():
     if a.action=='watch':print('Problems: '+(', '.join(watch.watch(c)) or 'none'));return
     if a.action=='verify' and not any(watch.verify_due(t) for t in c.get('targets',[c])):print('Monthly check not due');return
     if a.action=='verify' and c.get('verify_require_ac',True) and not ac_online():print('Monthly check waits for AC power');return
+    if a.action=='verify' and c.get('skip_metered',True) and is_metered():print('Monthly check pauses on metered network');return
     with (STATE/'runner.lock').open('a') as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
-            # A scheduled check simply waits for tomorrow rather than reporting a failure.
+            # Scheduled checks wait for the next tick instead of failing and triggering OnFailure.
             if a.action=='verify':print('A backup is running; the monthly check will retry');return
+            if a.action=='run' and not a.now and not a.json:print('Skipped: another backup operation is active');return
             raise SystemExit('Another backup operation is active')
         if a.action!='run':check_version(c)
         def stop(signum,frame):raise InterruptedError('Backup operation interrupted')

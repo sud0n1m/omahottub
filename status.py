@@ -34,17 +34,33 @@ def parse_time(value):
         return None
 
 
-def unit_properties(unit):
+def units_properties(units):
+    if not units:
+        return {}
     try:
         result = subprocess.run(
-            ['systemctl', '--user', 'show', unit, '--timestamp=unix', '--property=LoadState,ActiveState,SubState,UnitFileState,NextElapseUSecRealtime,Result'],
+            ['systemctl', '--user', 'show', *units, '--timestamp=unix', '--property=Id,LoadState,ActiveState,SubState,UnitFileState,NextElapseUSecRealtime,Result'],
             capture_output=True, text=True, timeout=3, check=False)
-        if result.returncode or len(result.stdout) > 8192:
-            return None
-        props = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
-        return props if props.get('LoadState') == 'loaded' else None
+        if result.returncode or len(result.stdout) > 32768:
+            return {}
+        out = {}
+        current = {}
+        for line in result.stdout.splitlines() + ['']:
+            if not line.strip():
+                uid = current.get('Id')
+                if uid and current.get('LoadState') == 'loaded':
+                    out[uid] = current
+                current = {}
+            elif '=' in line:
+                k, v = line.split('=', 1)
+                current[k] = v
+        return out
     except (OSError, subprocess.TimeoutExpired):
-        return None
+        return {}
+
+
+def unit_properties(unit):
+    return units_properties([unit]).get(unit)
 
 
 def stamp(value, now):
@@ -265,7 +281,17 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=(), dest_st
     checked = check if isinstance(check, dict) and check.get('profile') == c['profile'] else {}
     checked_at = parse_time(checked.get('finished'))
     # The data check and restore drill run monthly, so a recent pass covers the daily backups after it.
-    passed = bool(checked_at and checked_at <= now and now - checked_at <= timedelta(days=c.get('verify_days', 30) + 5))
+    primary_passed = bool(checked_at and checked_at <= now and now - checked_at <= timedelta(days=c.get('verify_days', 30) + 5))
+    overdue_others = []
+    for t, r, k in others:
+        if not parse_time(r.get('finished')):
+            continue
+        vk = k if isinstance(k, dict) and k.get('profile') == t['profile'] else {}
+        v_at = parse_time(vk.get('finished'))
+        v_days = t.get('verify_days', c.get('verify_days', 30)) + 5
+        if not (v_at and v_at <= now and now - v_at <= timedelta(days=v_days)):
+            overdue_others.append(t['name'])
+    passed = primary_passed and not overdue_others
     drill = checked.get('drill') if isinstance(checked.get('drill'), dict) else {}
     current = current if isinstance(current, dict) and current.get('profile') == c['profile'] else {}
     service_loaded = bool(service or now_service)
@@ -336,7 +362,8 @@ def borg_view(current, receipt, check, c, service, timer, now, extra=(), dest_st
         dueValue=stamp((slot if is_due else slot+timedelta(days=1)).isoformat(),now),
         nextCheck=stamp(next_dt.isoformat(),now) if next_dt else 'Unavailable',
         checksPassed=passed,verificationSummary=('✓ Data check and restore drill passed' if drill else '✓ Repository data check passed') if passed
-            else 'Monthly data check overdue' if checked_at else 'Monthly data check not run yet',
+            else (f"Monthly data check overdue ({', '.join(overdue_others)})" if (primary_passed and overdue_others)
+                  else ('Monthly data check overdue' if checked_at else 'Monthly data check not run yet')),
         verificationTime=stamp(checked.get('finished'),now) if passed else 'Runs monthly after a backup, on AC power',
         verificationTimeAbsolute=absolute(checked.get('finished'),now) if checked_at else 'Not yet run',
         recoverySummary='\n'.join(recovery_lines),
@@ -355,9 +382,10 @@ def main():
     try:
         from backend.common import config, read, STATE as borg_state
         c=config(candidate)
-        service=unit_properties('omarchy-backup.service')
-        now_service=unit_properties('omarchy-backup-now.service')
-        trigger=unit_properties('omarchy-backup-trigger.service')
+        units = units_properties(['omarchy-backup.service', 'omarchy-backup-now.service', 'omarchy-backup-trigger.service', 'omarchy-backup.timer'])
+        service = units.get('omarchy-backup.service')
+        now_service = units.get('omarchy-backup-now.service')
+        trigger = units.get('omarchy-backup-trigger.service')
         try:
             with (borg_state/'runner.lock').open('r') as lock:
                 try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -365,7 +393,7 @@ def main():
         except FileNotFoundError:pass
         extra=[(t,read(borg_state/t['receipt'],{}),read(borg_state/t['check'],{})) for t in c['targets'][1:]]
         data=borg_view(read(borg_state/'status.json',{}),read(borg_state/'last-success.json',{}),read(borg_state/'last-check.json',{}),c,
-            service,unit_properties('omarchy-backup.timer'),datetime.now().astimezone(),extra,
+            service,units.get('omarchy-backup.timer'),datetime.now().astimezone(),extra,
             dest_status=read(borg_state/'destinations.json',{}),now_service=now_service,trigger=trigger)
     except Exception:
         data=dict(backend='borg',state='unavailable',headline='Backup setup needs attention',reason='Could not read the Borg configuration or local status.',canStart=False,managerAvailable=False)

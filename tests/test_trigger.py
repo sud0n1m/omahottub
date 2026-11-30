@@ -17,15 +17,19 @@ class ParseSignalTest(unittest.TestCase):
         self.assertIsNone(trigger.parse_signal_event(hdr,['   uint32 40']))
         self.assertIsNone(trigger.parse_signal_event(hdr,['   uint32 20']))
 
+    def test_match_rules_use_dbus_properties(self):
+        self.assertTrue(any("interface='org.freedesktop.DBus.Properties'" in r and "path='/org/freedesktop/NetworkManager'" in r for r in trigger.MATCH_RULES))
+        self.assertTrue(any("interface='org.freedesktop.DBus.Properties'" in r and "path='/org/freedesktop/UPower'" in r for r in trigger.MATCH_RULES))
+
     def test_networkmanager_properties_changed(self):
-        hdr="signal time=1.0 sender=:1.2 -> path=/org/freedesktop/NetworkManager; interface=org.freedesktop.NetworkManager; member=PropertiesChanged"
-        self.assertEqual(trigger.parse_signal_event(hdr,['   array [','      dict entry(','         string "Connectivity"','         variant             uint32 4','      )','   ]']),'network')
-        self.assertIsNone(trigger.parse_signal_event(hdr,['   array [','      dict entry(','         string "Connectivity"','         variant             uint32 2','      )','   ]']))
-        self.assertEqual(trigger.parse_signal_event(hdr,['   array [','      dict entry(','         string "Metered"','         variant             uint32 4','      )','   ]']),'unmetered')
-        self.assertIsNone(trigger.parse_signal_event(hdr,['   array [','      dict entry(','         string "Metered"','         variant             uint32 1','      )','   ]']))
+        hdr="signal time=1.0 sender=:1.2 -> path=/org/freedesktop/NetworkManager; interface=org.freedesktop.DBus.Properties; member=PropertiesChanged"
+        self.assertEqual(trigger.parse_signal_event(hdr,['   string "org.freedesktop.NetworkManager"','   array [','      dict entry(','         string "Connectivity"','         variant             uint32 4','      )','   ]','   array [',']']),'network')
+        self.assertIsNone(trigger.parse_signal_event(hdr,['   string "org.freedesktop.NetworkManager"','   array [','      dict entry(','         string "Connectivity"','         variant             uint32 2','      )','   ]']))
+        self.assertEqual(trigger.parse_signal_event(hdr,['   string "org.freedesktop.NetworkManager"','   array [','      dict entry(','         string "Metered"','         variant             uint32 4','      )','   ]']),'unmetered')
+        self.assertIsNone(trigger.parse_signal_event(hdr,['   string "org.freedesktop.NetworkManager"','   array [','      dict entry(','         string "Metered"','         variant             uint32 1','      )','   ]']))
 
     def test_upower_ac_plugged_triggers_only_on_false_on_battery(self):
-        hdr="signal time=1.0 sender=:1.3 -> path=/org/freedesktop/UPower; interface=org.freedesktop.UPower; member=PropertiesChanged"
+        hdr="signal time=1.0 sender=:1.3 -> path=/org/freedesktop/UPower; interface=org.freedesktop.DBus.Properties; member=PropertiesChanged"
         self.assertEqual(trigger.parse_signal_event(hdr,['   string "org.freedesktop.UPower"','   array [','      dict entry(','         string "OnBattery"','         variant             boolean false','      )','   ]']),'power')
         self.assertIsNone(trigger.parse_signal_event(hdr,['   string "org.freedesktop.UPower"','   array [','      dict entry(','         string "OnBattery"','         variant             boolean true','      )','   ]']))
 

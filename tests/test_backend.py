@@ -235,8 +235,50 @@ class Backend(unittest.TestCase):
    with patch.object(backup,'STATE',state),patch.object(backup,'borg',side_effect=fake_borg):
     backup.capture(c,src,'home-20261023T010000Z-0123abcd')
     backup.capture(c,src,'home-20261023T010000Z-0123abcd',manifest=manifest)
-   self.assertIn('--checkpoint-interval',calls[0][0]);self.assertIn('300',calls[0][0]);self.assertIn('--paths-from-command',calls[0][0]);self.assertIsNone(calls[0][1])
-   self.assertIn('--checkpoint-interval',calls[1][0]);self.assertIn('--paths-from-stdin',calls[1][0]);self.assertEqual(calls[1][1],manifest)
+   self.assertIn('--checkpoint-interval',calls[0][0]);self.assertIn('300',calls[0][0]);self.assertIn('auto,zstd,3',calls[0][0]);self.assertIn('--paths-from-command',calls[0][0]);self.assertIsNone(calls[0][1])
+   self.assertIn('--checkpoint-interval',calls[1][0]);self.assertIn('auto,zstd,3',calls[1][0]);self.assertIn('--paths-from-stdin',calls[1][0]);self.assertEqual(calls[1][1],manifest)
+ def test_selected_respects_valid_cachedir_tag_and_not_root(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d)
+   (root/'CACHEDIR.TAG').write_bytes(common.CACHEDIR_TAG_SIGNATURE+b'\n')
+   (root/'keep.txt').write_text('keep')
+   (root/'sub').mkdir();(root/'sub/CACHEDIR.TAG').write_bytes(common.CACHEDIR_TAG_SIGNATURE+b'\n');(root/'sub/skip.txt').write_text('skip')
+   (root/'bad').mkdir();(root/'bad/CACHEDIR.TAG').write_text('not valid');(root/'bad/keep2.txt').write_text('keep2')
+   rows=set(common.selected(root,{'exclude_prefixes':[],'exclude_directories':[]}))
+   self.assertIn('keep.txt',rows);self.assertIn('bad/keep2.txt',rows)
+   self.assertNotIn('sub',rows);self.assertNotIn('sub/skip.txt',rows)
+ def test_covered_tick_preserves_existing_failed_status(self):
+  with tempfile.TemporaryDirectory() as d:
+   state=Path(d);c={'profile':'one','targets':[{'profile':'one','receipt':'last-success.json'}]}
+   (state/'status.json').write_text(json.dumps({'state':'failed','reason':'verify failed','profile':'one'}))
+   with patch.object(backup,'STATE',state),patch.object(backup,'due',return_value=False):
+    backup.run(c)
+   self.assertEqual(json.loads((state/'status.json').read_text())['state'],'failed')
+   (state/'status.json').write_text(json.dumps({'state':'success','profile':'one'}))
+   with patch.object(backup,'STATE',state),patch.object(backup,'due',return_value=False):
+    backup.run(c)
+   self.assertEqual(json.loads((state/'status.json').read_text())['reason'],'covered')
+ def test_scheduled_run_skips_quietly_on_active_lock_while_manual_errors(self):
+  with tempfile.TemporaryDirectory() as d:
+   state=Path(d);c={'profile':'one','borg':'/fixture/borg','targets':[{'profile':'one','receipt':'last-success.json'}]}
+   out=io.StringIO()
+   with patch.object(backup,'STATE',state),patch.object(backup,'config',return_value=c),\
+        patch.object(backup.fcntl,'flock',side_effect=BlockingIOError),patch.object(sys,'argv',['omahottub','run']),contextlib.redirect_stdout(out):
+    backup.main()
+   self.assertEqual(out.getvalue().strip(),'Skipped: another backup operation is active')
+   with patch.object(backup,'STATE',state),patch.object(backup,'config',return_value=c),\
+        patch.object(backup.fcntl,'flock',side_effect=BlockingIOError),patch.object(sys,'argv',['omahottub','run','--now']):
+    with self.assertRaisesRegex(SystemExit,'Another backup operation is active'):backup.main()
+ def test_verify_pauses_on_metered_network(self):
+  with tempfile.TemporaryDirectory() as d:
+   out=io.StringIO()
+   c={'profile':'p','borg':'/fixture/borg','skip_metered':True,'verify_require_ac':True,'targets':[{'profile':'p'}]}
+   with patch.object(backup,'STATE',Path(d)),patch.object(backup,'config',return_value=c),\
+        patch.object(backup.watch,'verify_due',return_value=True),patch.object(backup,'ac_online',return_value=True),\
+        patch.object(backup,'is_metered',return_value=True),patch.object(backup.subprocess,'check_output',side_effect=AssertionError('borg ran')),\
+        patch.object(sys,'argv',['omahottub','verify']),contextlib.redirect_stdout(out):
+    backup.main()
+   self.assertEqual(out.getvalue().strip(),'Monthly check pauses on metered network')
  def test_manual_now_overrides_due_power_and_metered(self):
   c={'profile':'one','require_ac':True,'skip_metered':True,'targets':[{'profile':'one','name':'nas','receipt':'last-success.json'}]}
   expected='/var/lib/omarchy-backup/home/'+Path.home().name

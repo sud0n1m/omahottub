@@ -40,14 +40,16 @@ class Config(unittest.TestCase):
         self.assertEqual(travel['network_wait_seconds'],45)
         self.assertFalse(travel['verify_require_ac'])
     def test_bad_travel_options_refused(self):
-        for bad in [{'min_battery_percent':30},{'require_ac':False,'min_battery_percent':0},{'require_ac':False,'min_battery_percent':101},{'require_ac':False,'min_battery_percent':True},{'verify_require_ac':'yes'},{'skip_metered':'yes'},{'skip_metered':1},{'network_wait_seconds':-1},{'network_wait_seconds':121},{'local_subnets':'10.0.0.0/23'},{'local_subnets':['not-a-cidr']},{'local_subnets':['']}]:
+        for bad in [{'min_battery_percent':30},{'require_ac':False,'min_battery_percent':0},{'require_ac':False,'min_battery_percent':101},{'require_ac':False,'min_battery_percent':True},{'verify_require_ac':'yes'},{'skip_metered':'yes'},{'skip_metered':1},{'parallel_destinations':'yes'},{'parallel_destinations':1},{'network_wait_seconds':-1},{'network_wait_seconds':121},{'local_subnets':'10.0.0.0/23'},{'local_subnets':['not-a-cidr']},{'local_subnets':['']}]:
             with self.subTest(bad),tempfile.TemporaryDirectory() as d,self.assertRaises(ValueError):write_config(d,**bad)
-    def test_skip_metered_default_and_profile_unchanged(self):
+    def test_skip_metered_and_parallel_defaults_and_profile_unchanged(self):
         with tempfile.TemporaryDirectory() as d:
-            plain=write_config(d);metered=write_config(d,skip_metered=False)
+            plain=write_config(d);metered=write_config(d,skip_metered=False,parallel_destinations=False)
         self.assertTrue(plain['skip_metered']);self.assertFalse(metered['skip_metered'])
+        self.assertTrue(plain['parallel_destinations']);self.assertFalse(metered['parallel_destinations'])
         self.assertEqual(plain['profile'],metered['profile'])
         self.assertFalse(metered['targets'][0]['skip_metered'])
+        self.assertFalse(metered['targets'][0]['parallel_destinations'])
 
 class Run(unittest.TestCase):
     def setUp(self):
@@ -191,6 +193,66 @@ class Run(unittest.TestCase):
         with self.assertRaises(ValueError):backup.pick_target(self.c,'unknown')
         with patch.object(backup,'reachable',return_value=False),self.assertRaises(RuntimeError):
             backup.pick_target(self.c)
+    def test_parallel_run_executes_concurrently_and_isolates_failure(self):
+        import threading
+        c=dict(self.c,parallel_destinations=True)
+        barrier=threading.Barrier(2,timeout=2)
+        def concurrent_cap(t,source,name):
+            barrier.wait()
+            if t['name']=='nas':raise RuntimeError('nas boom')
+            return {'duration_s':1.0,'stats':{'deduplicated_size':10}}
+        with patch.object(backup,'STATE',self.state),patch.object(backup,'reachable',return_value=True),\
+             patch.object(backup,'snapshot',side_effect=[self.home,'']),patch.object(backup,'capture',side_effect=concurrent_cap):
+            with self.assertRaisesRegex(RuntimeError,'Backup failed for nas'):backup.run(c)
+        dest=json.loads((self.state/'destinations.json').read_text())
+        self.assertEqual(dest['nas']['state'],'failed');self.assertEqual(dest['offsite']['state'],'saved')
+    def test_parallel_run_sleep_interrupt_stops_both_cleanly(self):
+        import signal,threading,time
+        for name in ['key','password','hosts']:(self.state/name).write_text('fixture');(self.state/name).chmod(0o600)
+        fake=self.state/'fake-borg'
+        fake.write_text(
+            '#!/usr/bin/env python3\n'
+            'import os,signal,sys,time\n'
+            'from pathlib import Path\n'
+            'repo=[a for a in sys.argv if "::" in a][0].split("::")[0]\n'
+            'state=Path(%r)\n'
+            'def h(s,f):\n'
+            ' (state/(repo+"-unlocked")).write_text("unlocked")\n'
+            ' sys.exit(130)\n'
+            'signal.signal(signal.SIGINT,h)\n'
+            '(state/(repo+"-ready")).write_text("ready")\n'
+            'while True: time.sleep(0.05)\n' % str(self.state)
+        )
+        fake.chmod(0o700)
+        creds={'borg':str(fake),'ssh_key':str(self.state/'key'),'password_file':str(self.state/'password'),'known_hosts':str(self.state/'hosts')}
+        c=dict(self.c,parallel_destinations=True,**creds)
+        c['targets']=[dict(c,name='nas',repository='rnas',receipt='last-success.json',label=''),
+            dict(c,name='offsite',repository='roff',profile='p2',receipt='last-success.offsite.json',label='-offsite')]
+        prev=signal.getsignal(signal.SIGALRM)
+        signal.signal(signal.SIGALRM,lambda s,f:(_ for _ in ()).throw(backup.SleepInterrupt('sleep')))
+        main_pid=os.getpid()
+        orig_borg=backup.borg
+        def run_borg(cfg,args,label,cwd=None,**kw):return orig_borg(cfg,args,label,cwd=self.state,**kw)
+        def fire():
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline and not ((self.state/'rnas-ready').exists() and (self.state/'roff-ready').exists()):
+                time.sleep(0.02)
+            os.kill(main_pid,signal.SIGALRM)
+        th=threading.Thread(target=fire,daemon=True);th.start()
+        try:
+            with patch.object(backup,'STATE',self.state),patch.object(backup,'reachable',return_value=True),\
+                 patch.object(backup,'borg',side_effect=run_borg),\
+                 patch.object(backup,'snapshot',side_effect=[self.home,'']) as snap:
+                backup.run(c)
+        finally:
+            th.join(timeout=2);signal.signal(signal.SIGALRM,prev)
+        self.assertEqual([x.args[0] for x in snap.call_args_list],['create','delete'])
+        self.assertEqual((self.state/'rnas-unlocked').read_text(),'unlocked')
+        self.assertEqual((self.state/'roff-unlocked').read_text(),'unlocked')
+        self.assertFalse((self.state/'last-failure-backup.stderr').exists())
+        self.assertFalse((self.state/'last-failure-backup-offsite.stderr').exists())
+        dest=json.loads((self.state/'destinations.json').read_text())
+        self.assertEqual((dest['nas']['state'],dest['offsite']['state']),('interrupted','interrupted'))
 
 class Watch(unittest.TestCase):
     def setUp(self):
@@ -267,4 +329,23 @@ class Panel(unittest.TestCase):
         self.assertIn('(failed: temporary connection drop)',data['destinations'])
         self.assertIn('nas verify:',data['recoverySummary']);self.assertIn('25/25 drill files matched',data['recoverySummary'])
         self.assertIn('offsite verify: not run yet',data['recoverySummary'])
+    def test_units_properties_batch_and_overdue_secondary_check(self):
+        sample=('Id=omarchy-backup.service\nLoadState=loaded\nActiveState=inactive\n\n'
+                'Id=omarchy-backup-trigger.service\nLoadState=loaded\nActiveState=active\n\n'
+                'Id=missing.service\nLoadState=not-found\n\n')
+        class R:
+            returncode=0;stdout=sample
+        with patch.object(view.subprocess,'run',return_value=R()):
+            units=view.units_properties(['omarchy-backup.service','omarchy-backup-trigger.service','missing.service'])
+        self.assertEqual(set(units),{'omarchy-backup.service','omarchy-backup-trigger.service'})
+        now=datetime.now(timezone.utc);c={'profile':'p1','due_hour':0,'name':'nas'};off={'name':'offsite','profile':'p2','due_hour':0,'verify_days':90}
+        svc={'ActiveState':'inactive'};tmr={'ActiveState':'active','UnitFileState':'enabled'}
+        saved1={'profile':'p1','finished':now.isoformat(),'stats':{'deduplicated_size':0}}
+        saved2={'profile':'p2','finished':now.isoformat(),'stats':{'deduplicated_size':0}}
+        chk1={'profile':'p1','finished':now.isoformat(),'drill':{'sampled':25,'compared':25}}
+        data=view.borg_view({},saved1,chk1,c,svc,tmr,now,[(off,saved2,{})])
+        self.assertFalse(data['checksPassed']);self.assertEqual(data['verificationSummary'],'Monthly data check overdue (offsite)')
+        chk2={'profile':'p2','finished':(now-timedelta(days=10)).isoformat(),'drill':{'sampled':25,'compared':25}}
+        data=view.borg_view({},saved1,chk1,c,svc,tmr,now,[(off,saved2,chk2)])
+        self.assertTrue(data['checksPassed'])
 if __name__=='__main__':unittest.main()
